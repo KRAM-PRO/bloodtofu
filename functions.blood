@@ -1,0 +1,173 @@
+namespace bloodtofu
+
+pub fn check_function(name: str, n: u64) fails { Problem } {
+    let ok = match name {
+        "upper" | "lower" | "trimspace" | "length" | "keys" | "values" | "sort" |
+        "toset" | "tolist" | "distinct" | "tostring" | "tonumber" | "tobool" | "sensitive" => n == 1,
+        "join" | "split" | "contains" | "element" | "+" => n == 2,
+        "replace" => n == 3,
+        "lookup" => n == 2 || n == 3,
+        "concat" | "merge" | "format" | "min" | "max" => n > 0,
+        _ => fail problem("unsupported function '$name'"),
+    }
+    if !ok { fail problem("incorrect argument count for '$name'") }
+}
+
+pub fn select_value(value: std.json.Value, key: std.json.Value) -> std.json.Value fails { Problem } {
+    if value.is_array() && key.as_u64() is .Some(i) {
+        return value.at(i) catch { _ => fail problem("index out of range") }
+    }
+    if value.is_object() && key.as_str() is .Some(k) {
+        return value.get(k) catch { _ => fail problem("unknown map key") }
+    }
+    fail problem("invalid collection index")
+}
+
+priv fn integer(v: std.json.Value) -> i64 fails { Problem } {
+    let .Some(n) = v.as_i64() else { fail problem("expected an integer") }
+    n
+}
+
+pub fn string_set(v: std.json.Value) -> std.json.Value fails { Problem } {
+    let names: Vec<str> = []
+    for item in elements(v)? {
+        let .Some(s) = item.as_str() else { fail problem("expected a collection of strings") }
+        if !names.contains(s) { names.push(move s) }
+    }
+    names.sort()
+    strings(names)
+}
+
+priv fn formatted(args: Vec<std.json.Value>) -> str fails { Problem } {
+    let pattern = scalar_text(args[0])?
+    let s = ""
+    let i: u64 = 0
+    let pos: u64 = 1
+    while i < pattern.len() {
+        let mark = pattern.find_from("%", i) ?? pattern.len()
+        s.push(pattern[i..mark])
+        if mark == pattern.len() { break }
+        i = mark + 1
+        if i < pattern.len() && pattern.byte(i) == '%' {
+            s.push("%")
+            i += 1
+            continue
+        }
+        let start = i
+        while i < pattern.len() && std.text.is_ascii_digit(pattern.byte(i)) { i += 1 }
+        if pos >= args.len() || i == pattern.len() { fail problem("invalid format arguments") }
+        let width = if i == start { 0 } else { std.num.parse_u64(pattern[start..i]) ?? 1025 }
+        if width > 1024 { fail problem("excessive format width") }
+        let ch = pattern.byte(i)
+        let part = match ch {
+            's' | 'v' => scalar_text(args[pos])?,
+            'd' => "${integer(args[pos])?}",
+            _ => fail problem("expected %s, %v, %d or %%"),
+        }
+        if width > part.len() {
+            let zero = pattern.byte(start) == '0' && ch == 'd'
+            if zero && part.starts_with("-") {
+                s.push("-")
+                s.push(std.text.repeat("0", width - part.len()))
+                s.push(part[1..part.len()])
+            } else {
+                s.push(std.text.repeat(if zero { "0" } else { " " }, width - part.len()))
+                s.push(part)
+            }
+        } else { s.push(part) }
+        i += 1
+        pos += 1
+    }
+    if pos != args.len() { fail problem("unused format arguments") }
+    s
+}
+
+pub fn call_builtin(name: str, args: Vec<std.json.Value>) -> std.json.Value from {} fails { Problem } {
+    if name == "@coerce" && args.len() == 2 { return convert(args[0], args[1])? }
+    check_function(name, args.len())?
+    let v = args[0].clone()
+    match name {
+        "upper" => text_value(std.text.upper(scalar_text(v)?)),
+        "lower" => text_value(std.text.lower(scalar_text(v)?)),
+        "trimspace" => text_value(scalar_text(v)?.trim()),
+        "tostring" => convert(v, text_value("string"))?,
+        "tonumber" => convert(v, text_value("number"))?,
+        "tobool" => convert(v, text_value("bool"))?,
+        "sensitive" => v,
+        "format" => text_value(formatted(args)?),
+        "replace" => {
+            let from = scalar_text(args[1])?
+            if from.is_empty() || (from.starts_with("/") && from.ends_with("/")) { fail problem("replace expects a non-empty literal pattern") }
+            text_value(scalar_text(v)?.replace(from, scalar_text(args[2])?))
+        },
+        "length" => {
+            if v.as_str() is .Some(s) { return std.json.Value.from_u64(std.text.grapheme_count(s)) }
+            if !v.is_array() && !v.is_object() { fail problem("length requires a string, list or map") }
+            std.json.Value.from_u64(v.len())
+        },
+        "keys" | "values" => {
+            let keys = keys_of(v)?
+            keys.sort()
+            if name == "keys" { return strings(keys) }
+            let out: Vec<std.json.Value> = []
+            for key in keys { out.push(required(v, key)?) }
+            list_value(move out)
+        },
+        "lookup" => {
+            if !v.is_object() { fail problem("lookup requires a map") }
+            let key = scalar_text(args[1])?
+            if args.len() == 3 { return v.get(key) ?? args[2].clone() }
+            select_value(v, text_value(key))?
+        },
+        "toset" => string_set(v)?,
+        "tolist" => list_value(elements(v)?),
+        "sort" | "join" => {
+            let seq = if name == "sort" { elements(v)? } else { elements(args[1])? }
+            let parts: Vec<str> = []
+            for item in seq { parts.push(scalar_text(item)?) }
+            if name == "join" { return text_value(std.text.join(parts, scalar_text(v)?)) }
+            parts.sort()
+            strings(parts)
+        },
+        "split" => {
+            let sep = scalar_text(v)?
+            if sep.is_empty() { fail problem("split expects a non-empty separator") }
+            strings(scalar_text(args[1])?.split(sep))
+        },
+        "distinct" | "concat" => {
+            let out: Vec<std.json.Value> = []
+            for arg in args {
+                for item in elements(arg)? {
+                    if name != "distinct" || !out.contains(item) { out.push(item.clone()) }
+                }
+            }
+            list_value(move out)
+        },
+        "merge" => {
+            let obj = std.json.object().finish()
+            for item in args { obj = merge(obj, item)? }
+            obj
+        },
+        "element" => {
+            if !v.is_array() || v.len() == 0 { fail problem("element needs a non-empty list") }
+            let .Some(i) = args[1].as_u64() else { fail problem("element needs a non-negative index") }
+            select_value(v, std.json.Value.from_u64(i % v.len()))?
+        },
+        "contains" => .Bool { value: elements(v)?.contains(args[1]) },
+        "min" | "max" => {
+            let x = integer(v)?
+            for a in args {
+                let n = integer(a)?
+                if (name == "min" && n < x) || (name == "max" && n > x) { x = n }
+            }
+            std.json.Value.from_i64(x)
+        },
+        "+" => {
+            let x = integer(v)?
+            let y = integer(args[1])?
+            let n = std.i64.checked_add(x, y) catch { _ => fail problem("integer overflow") }
+            std.json.Value.from_i64(n)
+        },
+        _ => fail problem("unsupported function"),
+    }
+}

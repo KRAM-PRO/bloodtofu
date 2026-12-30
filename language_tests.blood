@@ -1,0 +1,146 @@
+namespace bloodtofu
+
+priv fn compile_fixture(source: str) -> Config fails { Problem } {
+    provide { std.sys.MemFs } {
+        let inputs: Map<str, Expr> = Map.new()
+        expand(parse_unit(source)?, inputs)?
+    }
+}
+
+test "typed inputs, nested interpolation and indexed dependencies" {
+    let c = compile_fixture(r#"
+        variable "env" { type = string default = " LAB " }
+        variable "enabled" { type = bool default = true }
+        variable "names" { type = list(string) default = ["a","b"] }
+        resource "random_id" "token" { count = var.enabled ? length(var.names) : 0 byte_length = 2 }
+        resource "random_pet" "app" {
+            count = length(var.names)
+            prefix = "${lower(trimspace(var.env))}-${format("%s-%02d", var.names[count.index], count.index + 1)}-${random_id.token[count.index].hex}"
+        }
+        output "names" { value = random_pet.app[*].id }
+    "#)?
+    let app = c.resources.get("random_pet.app[1]")?
+    assert app.deps.len() == 1 && app.deps[0] == "random_id.token[1]"
+    let known: Map<str, std.json.Value> = Map.new()
+    known.insert("random_id.token[1]", std.json.Value.parse(r#"{"hex":"ff"}"#)?)
+    assert evaluate(app.args.get("prefix")?, known)? == text_value("lab-b-02-ff")
+    assert c.outputs[0].refs.len() == 2
+}
+
+test "zero count, set deduplication and stable map keys" {
+    let c = compile_fixture(r#"
+        variable "zones" { type = set(string) default = ["z","eu.1]","z"] }
+        resource "random_pet" "app" { for_each = var.zones prefix = each.key }
+        resource "random_uuid" "off" { count = 0 }
+        resource "random_pet" "labels" {
+            for_each = { prod = { name = "api" } }
+            prefix = "${each.key}-${each.value.name}"
+        }
+        output "none" { value = random_uuid.off[*].result }
+    "#)?
+    assert c.resources.len() == 3
+    assert fixed_value(c.outputs[0].expr)? == list_value([])
+    let app = c.resources.get(r#"random_pet.app["eu.1]"]"#)?
+    assert fixed_value(app.args.get("prefix")?)? == text_value("eu.1]")
+    let labels = c.resources.get(r#"random_pet.labels["prod"]"#)?
+    assert fixed_value(labels.args.get("prefix")?)? == text_value("prod-api")
+    assert !removed_key(c, app.address())
+    assert removed_key(c, r#"random_pet.app["old"]"#)
+    assert removed_key(c, "random_uuid.off[0]")
+    assert !removed_key(c, "random_uuid.unknown[0]")
+    assert config_address(r#"module.pool["eu.1]"].module.sub[0].random_pet.app["a\"b"]"#)? == "module.pool.module.sub.random_pet.app"
+}
+
+test "nested module exports preserve dependencies and caller scope" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("child")?
+        std.sys.Fs.create_dir("child/sub")?
+        save("child/main.tf", r#"
+            variable "label" { type = string }
+            module "leaf" { source = "./sub" prefix = var.label }
+            output "id" { value = module.leaf.name }
+        "#, 0o600)?
+        save("child/sub/main.tf", r#"
+            variable "prefix" { type = string }
+            resource "random_pet" "app" { prefix = var.prefix }
+            output "name" { value = random_pet.app.id }
+        "#, 0o600)?
+        let inputs: Map<str, Expr> = Map.new()
+        let c = expand(parse_unit(r#"
+            module "pool" { source = "./child" for_each = { a = "dev" } label = each.value }
+            resource "random_pet" "caller" { prefix = module.pool["a"].id }
+            resource "random_uuid" "after" { depends_on = [module.pool] }
+        "#)?, inputs)?
+        let path = r#"module.pool["a"].module.leaf.random_pet.app"#
+        assert c.resources.get("random_pet.caller")?.deps[0] == path
+        assert c.resources.get("random_uuid.after")?.deps[0] == path
+        assert fixed_value(c.resources.get(path)?.args.get("prefix")?)? == text_value("dev")
+        assert !removed_key(c, r#"module.pool["a"].random_uuid.missing"#)
+        assert removed_key(c, r#"module.pool["b"].module.leaf.random_pet.app"#)
+    }
+}
+
+test "known outputs drive repetition across siblings regardless of declaration order" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("inputs")?
+        save("inputs/main.tf", r#"
+            variable "n" { type = number }
+            output "size" { value = var.n }
+        "#, 0o600)?
+        let inputs: Map<str, Expr> = Map.new()
+        let c = expand(parse_unit(r#"
+            resource "random_uuid" "tokens" { count = module.repeat[0].size }
+            module "repeat" { source = "./inputs" count = module.base.size n = count.index + 2 }
+            module "base" { source = "./inputs" n = 1 }
+        "#)?, inputs)?
+        assert c.module_count == 2
+        assert c.resources.len() == 2
+        assert c.resources.contains("random_uuid.tokens[1]")
+    }
+}
+
+test "string and collection functions compose with stable ordering" {
+    let c = compile_fixture(r#"
+        output "keys" { value = join(",", keys(merge({z = 1}, {a = 2}))) }
+        output "map" { value = lookup({x = true}, "y", false) }
+        output "list" { value = distinct(concat(split(",", "r,y"), ["r", "b"])) }
+        output "pick" { value = element(sort(["d","a"]), 2) }
+        output "replace" { value = replace(upper("a-b"), "-", "_") }
+        output "val" { value = max(tonumber("2"), min(3, 4)) }
+        output "lazy" { value = false ? [][0] : "ok" }
+        output "has" { value = contains(tolist(toset(["a","a"])), "a") }
+        output "values" { value = values({b = 2, a = 1}) }
+    "#)?
+    let expected = std.json.Value.parse(r#"["a,z",false,["r","y","b"],"a","A_B",3,"ok",true,[1,2]]"#)?
+    for i in 0..c.outputs.len() { assert fixed_value(c.outputs[i].expr)? == expected.at(i)? }
+}
+
+test "invalid inputs and unsafe expansions fail early" {
+    for s in [
+        r#"variable "x" {} output "a" { value = var.x }"#,
+        r#"variable "x" { type = number default = "foo" } output "a" { value = var.x }"#,
+        r#"variable "x" { nullable = false default = null } output "a" { value = var.x }"#,
+        r#"variable "x" { sensitive = true default = "secret" } output "a" { value = upper(var.x) }"#,
+        r#"resource "random_uuid" "x" { count = -1 }"#,
+        r#"resource "random_uuid" "x" { count = 4097 }"#,
+        r#"resource "random_uuid" "x" { count = 1 for_each = {} }"#,
+        r#"resource "random_uuid" "x" { count = random_integer.n.result }"#,
+        r#"resource "random_uuid" "x" { for_each = sensitive(toset(["a"])) }"#,
+        r#"resource "random_uuid" "x" { for_each = ["a"] }"#,
+        r#"resource "random_pet" "x" { prefix = each.key }"#,
+        r#"resource "random_pet" "x" { prefix = count.index }"#,
+        r#"module "m" { source = "org/bucket/random" }"#,
+        r#"module "m" { source = "./" }"#,
+        r#"output "a" { value = length("a","b") }"#,
+        r#"output "a" { value = unsupported("x") }"#,
+    ] { assert (try compile_fixture(s)).is_err() }
+}
+
+test "sensitive inputs propagate through formatted outputs" {
+    let c = compile_fixture(r#"
+        variable "x" { sensitive = true default = "input" }
+        output "safe" { sensitive = true value = format("[%s]", var.x) }
+    "#)?
+    assert c.outputs[0].sensitive
+    assert (try fixed_value(c.outputs[0].expr)).is_err()
+}

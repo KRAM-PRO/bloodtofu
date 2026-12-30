@@ -1,0 +1,263 @@
+namespace bloodtofu
+
+priv fn put_inputs(mut dest: Map<str, Expr>, incoming: Map<str, Expr>) fails { Problem } {
+    let empty: Map<str, std.json.Value> = Map.new()
+    for k in incoming.keys_view() {
+        let expr = incoming.get(k) catch { _ => fail problem("invalid input") }
+        let value = evaluate(expr, empty)?
+        dest.insert(k.clone(), .Literal(move value))
+    }
+}
+
+priv fn read_vars(path: str, mut dest: Map<str, Expr>) needs { std.sys.Fs } fails { Problem } {
+    let info = std.sys.Fs.stat(path) catch { _ => fail problem("cannot open variable file") }
+    if !(info.kind is .File) || info.len > 1_048_576 { fail problem("expected a regular variable file up to 1 MiB") }
+    let source = std.sys.Fs.read_text(path) catch { _ => fail problem("cannot read variable file") }
+    if path.ends_with(".json") {
+        let json = std.json.Value.parse(source) catch { _ => fail problem("invalid variable JSON") }
+        for k in keys_of(json)? { dest.insert(k.clone(), .Literal(required(json, k)?)) }
+    } else {
+        let inputs = parse_inputs(source) catch { _ => fail problem("invalid assignment in variable file") }
+        put_inputs(mut dest, inputs)?
+    }
+}
+
+priv fn assign_text(unit: Unit, mut dest: Map<str, Expr>, key: str, text: str) fails { Problem } {
+    let input = unit.variables.get(key) catch { _ => fail problem("undeclared input variable") }
+    let expr = cli_value(input, text) catch { _ => fail problem("invalid argument for var.$key") }
+    let empty: Map<str, std.json.Value> = Map.new()
+    let val = evaluate(expr, empty) catch { _ => fail problem("invalid value for var.$key") }
+    dest.insert(key.clone(), .Literal(move val))
+}
+
+pub fn root_inputs(unit: Unit, args: Vec<str>) -> Map<str, Expr>
+    needs { std.sys.Fs, std.sys.Env } fails { Problem, std.sys.IoError } {
+    let dest: Map<str, Expr> = Map.new()
+    for key in unit.variables.keys_view() {
+        if std.sys.Env.var("TF_VAR_$key") is .Some(raw) { assign_text(unit, mut dest, key, raw)? }
+    }
+    for path in ["terraform.tfvars", "terraform.tfvars.json"] {
+        if std.sys.Fs.exists(path)? { read_vars(path, mut dest)? }
+    }
+    let paths: Vec<str> = []
+    for entry in std.sys.Fs.list(".")? {
+        if entry.name.ends_with(".auto.tfvars") || entry.name.ends_with(".auto.tfvars.json") {
+            paths.push(entry.name.clone())
+        }
+    }
+    paths.sort()
+    for file in paths { read_vars(file, mut dest)? }
+    let i: u64 = 1
+    while i < args.len() {
+        let option = args[i].clone()
+        i += 1
+        if option == "--yes" && i == 2 && (args[0] == "destroy" || args[0] == "apply") { continue }
+        let file = option == "-var-file" || option.starts_with("-var-file=")
+        let val = option == "-var" || option.starts_with("-var=")
+        if !file && !val { fail problem("expected -var name=value or -var-file path") }
+        let raw = ""
+        if (try option.find("=")) is .Ok(pos) {
+            raw = option[pos + 1..option.len()].clone()
+        } else {
+            if i >= args.len() { fail problem("missing option value") }
+            raw = args[i].clone()
+            i += 1
+        }
+        if file { read_vars(raw, mut dest)? }
+        else {
+            let at = raw.find("=") catch { _ => fail problem("expected -var name=value") }
+            assign_text(unit, mut dest, raw[0..at].clone(), raw[at + 1..raw.len()].clone())?
+        }
+    }
+    dest
+}
+
+priv fn bind_inputs(unit: Unit, provided: Map<str, Expr>) -> Map<str, Expr> fails { Problem } {
+    let result: Map<str, Expr> = Map.new()
+    for key in provided.keys_view() {
+        if !unit.variables.contains(key) { fail problem("undeclared input $key") }
+    }
+    for key in unit.variables.keys_view() {
+        let input = unit.variables.get(key) catch { _ => fail problem("invalid variable") }
+        let raw = if provided.lookup(key) is .Some(v) { v.clone() }
+            else if input.fallback is .Some(default_expr) { default_expr.clone() }
+            else { fail problem("missing input var.$key") }
+        let details = Links {}
+        inspect_expr(raw, mut details)
+        if details.refs.is_empty() {
+            let known: Map<str, std.json.Value> = Map.new()
+            let v = evaluate(raw, known)?
+            if !input.nullable && v.is_null() {
+                let .Some(fallback) = input.fallback else { fail problem("var.$key cannot be null") }
+                raw = fallback.clone()
+                if evaluate(raw, known)?.is_null() { fail problem("var.$key cannot be null") }
+            }
+            let _ = convert(evaluate(raw, known)?, input.ty) catch { _ => fail problem("invalid type for var.$key") }
+        } else if !provided.contains(key) { fail problem("variable default must be constant") }
+        if !input.ty.is_null() {
+            raw = .Call { name: "@coerce", args: [move raw, .Literal(input.ty.clone())] }
+        }
+        if input.sensitive { raw = .Call { name: "sensitive", args: [move raw] } }
+        result.insert("var.$key", move raw)
+    }
+    result
+}
+
+// Resolve the shape of the blocks before the provider graph. Module outputs
+// that only depend on inputs can determine the size of another block.
+priv fn expansion_order(unit: Unit) -> Vec<str> fails { Problem } {
+    let edges: Map<str, Vec<str>> = Map.new()
+    for addr in unit.blocks.keys_view() {
+        let block = unit.blocks.get(addr) catch { _ => fail problem("missing block") }
+        let links = Links {}
+        for key in block.args.keys_view() {
+            if block.kind != "module" && !meta(key) { continue }
+            let value = block.args.get(key) catch { _ => fail problem("missing module input") }
+            inspect_expr(value, mut links)
+        }
+        let deps: Vec<str> = []
+        for name in links.refs {
+            if unit.blocks.contains(name) && !deps.contains(name) { deps.push(name.clone()) }
+        }
+        edges.insert(addr.clone(), move deps)
+    }
+    order_graph(edges)?
+}
+
+priv fn child_dir(dir: str, block: Resource) -> str needs { std.sys.Fs } fails { Problem } {
+    let expr = block.args.get("source") catch { _ => fail problem("module source is required") }
+    let .Literal(path) = expr else { fail problem("expected a literal module source") }
+    let .Some(source) = path.as_str() else { fail problem("module source must be a string") }
+    if !source.starts_with("./") && !source.starts_with("../") {
+        fail problem("only local module paths starting with ./ or ../ are supported")
+    }
+    let folder = std.path.normalize(std.path.join(dir, source))
+    let st = std.sys.Fs.stat(folder) catch { _ => fail problem("local module not found: $folder") }
+    if !(st.kind is .Dir) { fail problem("expected a local module directory") }
+    folder
+}
+
+priv fn meta(key: str) -> bool { key == "count" || key == "for_each" }
+
+priv fn block_deps(block: Resource, scope: Scope, inherited: Vec<str>) -> Vec<str> {
+    let deps = inherited.clone()
+    for name in block.deps { deps.push("${scope.prefix}$name") }
+    deps
+}
+
+priv fn expand_resource(block: Resource, scope: Scope, it: Iteration, inherited: Vec<str>) -> Resource fails { Problem } {
+    let node = Resource {
+        kind: block.kind.clone(), name: block.name.clone(), scope: scope.prefix.clone(), key: it.key.clone(),
+        deps: block_deps(block, scope, inherited),
+    }
+    let links = Links {}
+    for key in block.args.keys_view() {
+        if meta(key) { continue }
+        let raw = block.args.get(key) catch { _ => fail problem("missing argument") }
+        let arg = bind(raw, scope, it)?
+        inspect_expr(arg, mut links)
+        node.args.insert(key.clone(), move arg)
+    }
+    node.refs = links.refs
+    node.secret = links.secret
+    node
+}
+
+priv fn expand_unit(unit: Unit, dir: str, prefix: str, inputs: Map<str, Expr>, inherited: Vec<str>,
+    stack: Vec<str>, mut config: Config) -> Vec<Output> needs { std.sys.Fs } fails { Problem } {
+    if stack.contains(dir) || stack.len() >= 16 { fail problem("recursive module or depth above 16: $dir") }
+    let parents = stack.clone()
+    parents.push(dir.clone())
+    let scope = Scope { prefix: prefix.clone(), inputs: bind_inputs(unit, inputs)? }
+    let iterations: Map<str, Vec<Iteration>> = Map.new()
+    for addr in expansion_order(unit)? {
+        let block = unit.blocks.get(addr) catch { _ => fail problem("missing block") }
+        let items = expand_keys(block, scope)?
+        let names: Vec<str> = []
+        for it in items { names.push("$addr${suffix(it.key)}") }
+        if block.args.contains("count") || block.args.contains("for_each") {
+            let paths: Vec<str> = []
+            for name in names { paths.push("$prefix$name") }
+            config.repetitions.insert("$prefix$addr", move paths)
+        }
+        scope.instances.insert(addr.clone(), move names)
+        if block.kind != "module" {
+            iterations.insert(addr.clone(), move items)
+            continue
+        }
+        let folder = child_dir(dir, block)?
+        let child = read_unit(folder)?
+        let deps = block_deps(block, scope, inherited)
+        let members: Vec<str> = []
+        for it in items {
+            if config.module_count >= 4096 { fail problem("more than 4096 module instances") }
+            config.module_count += 1
+            let instance = "$addr${suffix(it.key)}"
+            let bindings: Map<str, Expr> = Map.new()
+            for key in block.args.keys_view() {
+                if meta(key) || key == "source" { continue }
+                let arg = block.args.get(key) catch { _ => fail problem("missing module input") }
+                bindings.insert(key.clone(), bind(arg, scope, it)?)
+            }
+            let before = config.resources.len()
+            let exports = expand_unit(child, folder, "$prefix$instance.", bindings, deps, parents, mut config)?
+            for i in before..config.resources.len() { members.push(config.resources.keys_view()[i].clone()) }
+            for out in exports {
+                let v: Expr = if out.sensitive { .Call { name: "sensitive", args: [out.expr.clone()] } } else { out.expr.clone() }
+                scope.exports.insert("$instance.${out.name}", move v)
+            }
+        }
+        config.groups.insert("$prefix$addr", move members)
+    }
+
+    for addr in unit.blocks.keys_view() {
+        let block = unit.blocks.get(addr) catch { _ => fail problem("missing block") }
+        if block.kind == "module" { continue }
+        let names: Vec<str> = []
+        for it in (iterations.remove(addr) ?? []) {
+            if config.resources.len() >= 4096 { fail problem("more than 4096 total instances") }
+            let node = expand_resource(block, scope, it, inherited)?
+            let name = node.address()
+            if config.resources.contains(name) { fail problem("duplicate resource $name") }
+            names.push(name.clone())
+            config.resources.insert(move name, move node)
+        }
+        config.groups.insert("$prefix$addr", move names)
+    }
+    let outputs: Vec<Output> = []
+    for out in unit.outputs {
+        let expr = bind(out.expr, scope, Iteration {})?
+        let links = Links {}
+        inspect_expr(expr, mut links)
+        if links.secret && !out.sensitive { fail problem("output ${out.name} requires sensitive = true") }
+        outputs.push(Output { name: out.name.clone(), expr, refs: links.refs, sensitive: out.sensitive })
+    }
+    outputs
+}
+
+pub fn expand(unit: Unit, inputs: Map<str, Expr>) -> Config needs { std.sys.Fs } fails { Problem } {
+    let config = Config {}
+    let outs = expand_unit(unit, ".", "", inputs, [], [], mut config)?
+    config.outputs = outs
+    let addresses = config.resources.keys_view().to_vec()
+    for addr in addresses {
+        let node = config.resources.get(addr) catch { _ => fail problem("missing resource") }
+        let edges: Vec<str> = []
+        for dep in node.deps {
+            let members = config.groups.get(dep) catch { _ => fail problem("unknown dependency $dep") }
+            for m in members { if !edges.contains(m) { edges.push(m.clone()) } }
+        }
+        for path in node.refs {
+            let target = ref_address(path)?
+            if !edges.contains(target) { edges.push(move target) }
+        }
+        node.deps = edges
+        config.resources.insert(addr.clone(), move node)
+    }
+    config
+}
+
+pub fn load_config(args: Vec<str>) -> Config needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let unit = read_unit(".")?
+    expand(unit, root_inputs(unit, args)?)?
+}

@@ -116,7 +116,7 @@ pub fn configure(mut rpc: Rpc, fd: std.os.Fd)
     prep.message(1, dynamic(.Map([]))?)
     let reply = invoke(mut rpc, fd, "PrepareProviderConfig", prep.view_of(), 2)?
     let setup = proto.Writer.new()
-    setup.string(1, "0.2.0")
+    setup.string(1, "0.3.0")
     setup.message(2, part(reply, 1)?)
     let _ = invoke(mut rpc, fd, "Configure", setup.view_of(), 1)?
 }

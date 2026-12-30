@@ -15,10 +15,11 @@ priv fn proposed(spec: Schema, config: std.json.Value, prior: std.json.Value) ->
 priv fn output_values(config: Config, types: Map<str, Schema>, store: Store) -> std.json.Value fails { Problem } {
     let obj = std.json.object()
     for out in config.outputs {
-        let attr = ref_attribute(config, types, out.reference)?
+        let value = evaluate(out.expr, store.values)?
+        if value.is_null() { continue }
         let entry = std.json.object()
-        entry.push("type", attr.ty)
-        entry.push("value", lookup(store.values, out.reference)?)
+        entry.push("type", output_type(out.expr, value, config, types, store.values)?)
+        entry.push("value", value)
         if out.sensitive { entry.push("sensitive", .Bool { value: true }) }
         obj.push(out.name, entry.finish())
     }
@@ -27,7 +28,7 @@ priv fn output_values(config: Config, types: Map<str, Schema>, store: Store) -> 
 
 priv fn show_outputs(config: Config, store: Store) needs { std.sys.Stdio } fails { Problem, std.sys.IoError } {
     for out in config.outputs {
-        let value = if out.sensitive { "(sensitive)" } else { lookup(store.values, out.reference)?.encode() }
+        let value = if out.sensitive { "(sensitive)" } else { evaluate(out.expr, store.values)?.encode() }
         say("${out.name} = $value")?
     }
 }
@@ -77,21 +78,36 @@ priv fn depends_on_unknown(node: Resource, store: Store) -> bool fails { Problem
     false
 }
 
-priv fn remove_all(mut rpc: Rpc, fd: std.os.Fd, config: Config, mut store: Store)
+// Only a key that has disappeared from a still-declared repeated block
+// can be pruned. A missing declaration requires restoring the configuration.
+pub fn removed_key(config: Config, addr: str) -> bool {
+    for base in config.repetitions.keys_view() {
+        if !addr.starts_with("$base[") { continue }
+        let retained = for key in (config.repetitions.get(base) ?? []) {
+            if addr == key || addr.starts_with("$key.") { break true }
+        } else { false }
+        if !retained { return true }
+    }
+    false
+}
+
+priv fn remove_instances(mut rpc: Rpc, fd: std.os.Fd, config: Config, mut store: Store, prune: bool)
     needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
     fails { Problem, std.sys.IoError } {
     // Deletion follows the last persisted graph rather than a newly edited file.
-    let order = order_graph(store.edges)?
+    let order = saved_order(store)?
     if order.is_empty() { return say("No resources to destroy.")? }
     let nil = dynamic(.Nil)?
     for i in 0..order.len() {
         let addr = order[order.len() - 1 - i].clone()
-        let node = config.resources.get(addr) catch { _ => fail problem("missing resource $addr") }
-        let prior = read_current(mut rpc, fd, node.kind, snapshot_of(store, addr)?)?
+        if prune && config.resources.contains(addr) { continue }
+        let row = store.rows.get(addr) catch { _ => fail problem("missing resource $addr") }
+        let kind = string_field(row, "type")?
+        let prior = read_current(mut rpc, fd, kind, snapshot_of(store, addr)?)?
         let target = Snapshot { value: nil.clone(), opaque: prior.opaque.clone() }
-        let plan = change(mut rpc, fd, node.kind, prior, target, nil, false)?
+        let plan = change(mut rpc, fd, kind, prior, target, nil, false)?
         if !unpack(plan)?.is_nil() { fail problem("provider did not plan deletion") }
-        let removed = change(mut rpc, fd, node.kind, prior, plan, nil, true)?
+        let removed = change(mut rpc, fd, kind, prior, plan, nil, true)?
         if !unpack(removed)?.is_nil() { fail problem("provider did not confirm deletion") }
         forget(mut store, addr)
         checkpoint(mut store, std.json.object().finish())?
@@ -99,7 +115,7 @@ priv fn remove_all(mut rpc: Rpc, fd: std.os.Fd, config: Config, mut store: Store
     }
 }
 
-pub fn execute(mut rpc: Rpc, fd: std.os.Fd, command: str, config: Config, types: Map<str, Schema>)
+pub fn execute(mut rpc: Rpc, fd: std.os.Fd, command: str, config: Config, types: Map<str, Schema>, confirmed: bool)
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Problem, std.sys.IoError } {
     let graph = analyze(config, types)?
@@ -113,10 +129,14 @@ pub fn execute(mut rpc: Rpc, fd: std.os.Fd, command: str, config: Config, types:
     let validate = command == "validate"
     if !validate && std.sys.Fs.exists(TOFU_LOCK)? { fail problem("OpenTofu state is locked") }
     let store = if validate { new_store()? } else { load_store(types)? }
+    let removals: u64 = 0
     for addr in store.rows.keys_view() {
-        if !config.resources.contains(addr) { fail problem("state contains $addr outside this configuration. Restore the original configuration first") }
+        if config.resources.contains(addr) { continue }
+        if !removed_key(config, addr) { fail problem("state contains $addr outside this configuration. Restore the original configuration first") }
+        removals += 1
+        if command != "destroy" { say("- $addr")? }
     }
-    if command == "destroy" { return remove_all(mut rpc, fd, config, mut store)? }
+    if command == "destroy" { return remove_instances(mut rpc, fd, config, mut store, false)? }
     protect_saved(config, store, mut graph)?
 
     // First pass checks all known values before any write. Plans depending on
@@ -138,19 +158,30 @@ pub fn execute(mut rpc: Rpc, fd: std.os.Fd, command: str, config: Config, types:
             say("+ $addr")?
         }
     }
+    // Check outputs with known values before any resource is changed.
+    for out in config.outputs {
+        let known = for path in out.refs {
+            if !store.values.contains(ref_address(path)?) { break false }
+        } else { true }
+        if known { let _ = evaluate(out.expr, store.values)? }
+    }
     if validate { return say("Valid graph: ${graph.order.len()} resources.")? }
     let outputs = if additions == 0 { output_values(config, types, store)? } else { std.json.object().finish() }
     let output_change = pack_json(outputs)? != pack_json(required(store.base, "outputs")?)?
-    let edge_change = edges_changed(store, graph)
-    if additions == 0 && !output_change && !edge_change {
+    let edge_change = edges_changed(store, graph)?
+    if additions == 0 && removals == 0 && !output_change && !edge_change {
         say("No changes: ${graph.order.len()} resources.")?
         return show_outputs(config, store)?
     }
-    say("Plan: $additions to add, 0 to change, 0 to destroy.")?
+    say("Plan: $additions to add, 0 to change, $removals to destroy.")?
     if edge_change { say("Resource dependencies will change.")? }
     if output_change && additions == 0 { say("Outputs will change.")? }
     if command == "plan" { return }
     if command != "apply" { fail problem("expected apply") }
+    if removals > 0 {
+        if !confirmed { fail problem("confirm removal of indexed instances with btofu apply --yes") }
+        remove_instances(mut rpc, fd, config, mut store, true)?
+    }
     for addr in graph.order {
         if store.rows.contains(addr) { continue }
         let node = config.resources.get(addr) catch { _ => fail problem("invalid graph") }

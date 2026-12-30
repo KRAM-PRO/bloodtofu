@@ -5,15 +5,20 @@ pub fn resolve_schema(types: Map<str, Schema>, kind: str) -> Schema fails { Prob
 }
 
 pub fn ref_address(path: str) -> str fails { Problem } {
-    let parts = path.split(".")
-    if parts.len() != 3 { fail problem("invalid reference") }
-    "${parts[0]}.${parts[1]}"
+    let end = path.rfind(".") catch { _ => fail problem("invalid reference") }
+    if end == 0 { fail problem("invalid reference") }
+    path[0..end].clone()
+}
+
+priv fn ref_key(path: str) -> str fails { Problem } {
+    let end = path.rfind(".") catch { _ => fail problem("invalid attribute") }
+    path[end + 1..path.len()].clone()
 }
 
 pub fn ref_attribute(config: Config, types: Map<str, Schema>, path: str) -> Attribute fails { Problem } {
     let addr = ref_address(path)?
     let node = config.resources.get(addr) catch { _ => fail problem("unknown resource $addr") }
-    resolve_schema(types, node.kind)?.attribute(path.split(".")[2])?
+    resolve_schema(types, node.kind)?.attribute(ref_key(path)?)?
 }
 
 // Topological ordering is deterministic. A node is emitted only after all
@@ -85,6 +90,7 @@ pub fn analyze(config: Config, types: Map<str, Schema>) -> Graph fails { Problem
         }
         all.sort()
         closure.insert(addr.clone(), move all)
+        if node.secret { tainted.push(addr.clone()) }
         for path in node.refs {
             if ref_attribute(config, types, path)?.sensitive || tainted.contains(ref_address(path)?) {
                 tainted.push(addr.clone())
@@ -93,9 +99,11 @@ pub fn analyze(config: Config, types: Map<str, Schema>) -> Graph fails { Problem
         }
     }
     for out in config.outputs {
-        let attr = ref_attribute(config, types, out.reference)?
-        if !out.sensitive && (attr.sensitive || tainted.contains(ref_address(out.reference)?)) {
-            fail problem("output ${out.name} requires sensitive = true")
+        for path in out.refs {
+            let attr = ref_attribute(config, types, path)?
+            if !out.sensitive && (attr.sensitive || tainted.contains(ref_address(path)?)) {
+                fail problem("output ${out.name} requires sensitive = true")
+            }
         }
     }
     Graph { order, closure, tainted }
@@ -104,10 +112,10 @@ pub fn analyze(config: Config, types: Map<str, Schema>) -> Graph fails { Problem
 pub fn lookup(values: Map<str, std.json.Value>, path: str) -> std.json.Value fails { Problem } {
     let addr = ref_address(path)?
     let obj = values.get(addr) catch { _ => fail problem("unresolved dependency: $addr") }
-    required(obj, path.split(".")[2])?
+    required(obj, ref_key(path)?)?
 }
 
-priv fn scalar_text(v: std.json.Value) -> str fails { Problem } {
+pub fn scalar_text(v: std.json.Value) -> str fails { Problem } {
     if v.as_str() is .Some(s) { return s }
     if v.is_number() || v.is_bool() { return v.encode() }
     fail problem("expected a scalar string value")
@@ -117,6 +125,21 @@ pub fn evaluate(expr: Expr, values: Map<str, std.json.Value>) -> std.json.Value 
     match expr {
         .Literal(v) => v.clone(),
         .Ref(path) => lookup(values, path)?,
+        .Path { .. } => fail problem("an input value cannot reference another block"),
+        .Call { name, args } => {
+            if name == "@condition" && args.len() == 3 {
+                let .Bool { value } = evaluate(args[0], values)? else { fail problem("condition must be boolean") }
+                if value { return evaluate(args[1], values)? }
+                return evaluate(args[2], values)?
+            }
+            let inputs: Vec<std.json.Value> = []
+            for item in args { inputs.push(evaluate(item, values)?) }
+            call_builtin(name, inputs)?
+        },
+        .Index(pair) => {
+            if pair.len() != 2 { fail problem("invalid index") }
+            select_value(evaluate(pair[0], values)?, evaluate(pair[1], values)?)?
+        },
         .Template(parts) => {
             let s = ""
             for p in parts { s.push(scalar_text(evaluate(p, values)?)?) }
@@ -137,7 +160,7 @@ pub fn evaluate(expr: Expr, values: Map<str, std.json.Value>) -> std.json.Value 
 
 // These are all the cty types advertised by hashicorp/random 3.9.1.
 pub fn convert(v: std.json.Value, ty: std.json.Value) -> std.json.Value fails { Problem } {
-    if v.is_null() { return .Null }
+    if v.is_null() || ty.is_null() || ty == text_value("any") { return v.clone() }
     if ty.as_str() is .Some(name) {
         if name == "string" { return text_value(scalar_text(v)?) }
         if name == "number" {
@@ -151,9 +174,10 @@ pub fn convert(v: std.json.Value, ty: std.json.Value) -> std.json.Value fails { 
     } else if ty.is_array() && ty.len() == 2 {
         let collection = ty.at(0) ?? .Null
         let child = ty.at(1) ?? .Null
-        if collection == text_value("list") {
+        if collection == text_value("list") || collection == text_value("set") {
             let arr: Vec<std.json.Value> = []
             for item in elements(v)? { arr.push(convert(item, child)?) }
+            if collection == text_value("set") { return string_set(list_value(move arr))? }
             return list_value(move arr)
         }
         if collection == text_value("map") {

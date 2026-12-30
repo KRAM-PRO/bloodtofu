@@ -1,0 +1,102 @@
+namespace bloodtofu
+
+// v4 groups resource instances by module instance, resource type and label.
+// Only dependency addresses omit all module and resource keys.
+pub fn row_group(row: std.json.Value) -> str fails { Problem } {
+    let kind = string_field(row, "type")?
+    let name = string_field(row, "name")?
+    let prefix = if row.get_view("module").is_some() {
+        let path = string_field(row, "module")?
+        if !path.starts_with("module.") { fail problem("invalid module path") }
+        "$path."
+    } else { "" }
+    "$prefix$kind.$name"
+}
+
+pub fn with_instances(row: std.json.Value, move instances: Vec<std.json.Value>) -> std.json.Value fails { Problem } {
+    let patch = std.json.object()
+    patch.push("instances", list_value(move instances))
+    merge(row, patch.finish())?
+}
+
+pub fn config_address(address: str) -> str fails { Problem } {
+    let start: u64 = 0
+    let out = ""
+    while start < address.len() {
+        let open = address.find_from("[", start) ?? address.len()
+        out.push(address[start..open])
+        if open == address.len() { break }
+        let i = open + 1
+        let quoted = false
+        while i < address.len() {
+            let ch = address.byte(i)
+            if ch == '"' { quoted = !quoted }
+            if !quoted && ch == ']' { break }
+            if quoted && ch == '\\' && i + 1 < address.len() { i += 1 }
+            i += 1
+        }
+        if i >= address.len() { fail problem("invalid instance address") }
+        start = i + 1
+    }
+    out
+}
+
+pub fn saved_deps(graph: Graph, addr: str) -> Vec<str> fails { Problem } {
+    let out: Vec<str> = []
+    let here = config_address(addr)?
+    for item in (graph.closure.get(addr) ?? []) {
+        let dep = config_address(item)?
+        if dep != here && !out.contains(dep) { out.push(move dep) }
+    }
+    out.sort()
+    out
+}
+
+pub fn saved_order(store: Store) -> Vec<str> fails { Problem } {
+    let members: Map<str, Vec<str>> = Map.new()
+    for addr in store.rows.keys_view() {
+        let name = config_address(addr)?
+        let keys = members.get(name) ?? []
+        keys.push(addr.clone())
+        members.insert(move name, move keys)
+    }
+    let edges: Map<str, Vec<str>> = Map.new()
+    for addr in store.rows.keys_view() {
+        let deps: Vec<str> = []
+        for name in (store.edges.get(addr) ?? []) {
+            for dep in (members.get(name) ?? []) {
+                if !deps.contains(dep) { deps.push(dep.clone()) }
+            }
+        }
+        edges.insert(addr.clone(), move deps)
+    }
+    order_graph(edges)?
+}
+
+pub fn group_instances(store: Store) -> Vec<std.json.Value> fails { Problem } {
+    let blocks: Map<str, std.json.Value> = Map.new()
+    let instances: Map<str, Vec<std.json.Value>> = Map.new()
+    let keys = store.rows.keys_view().to_vec()
+    keys.sort()
+    for addr in keys {
+        let row = store.rows.get(addr) catch { _ => fail problem("missing state record") }
+        let base = row_group(row)?
+        let inst = required(row, "instances")?.at(0) catch { _ => fail problem("missing state instance") }
+        let group = instances.remove(base) ?? []
+        group.push(move inst)
+        instances.insert(base.clone(), move group)
+        if !blocks.contains(base) { blocks.insert(move base, move row) }
+    }
+    let batch: Vec<std.json.Value> = []
+    for base in blocks.keys_view() {
+        let row = blocks.get(base) catch { _ => fail problem("missing state block") }
+        let group = instances.remove(base) ?? []
+        group.sort_by { a, b =>
+            let x = (a.get("index_key") ?? std.json.Value.Null).as_u64() ?? 0
+            let y = (b.get("index_key") ?? std.json.Value.Null).as_u64() ?? 0
+            x.cmp(y)
+        }
+        batch.push(with_instances(row, move group)?)
+    }
+    batch
+}

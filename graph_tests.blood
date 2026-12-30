@@ -2,6 +2,7 @@ namespace bloodtofu
 
 test "parses maps, lists, interpolated and bare references across declarations" {
     let c = parse(r#"
+        resource "random_string" "seed" { length = 4 }
         resource "random_id" "x" {
             prefix = "key-${random_pet.name.id}"
             byte_length = random_integer.size.result
@@ -118,9 +119,9 @@ test "private bytes and metadata survive dependency editing" {
     "#)?
     let graph = analyze(conf, types)?
     assert (try protect_saved(conf, store, mut graph)).is_err()
-    assert edges_changed(store, graph)
+    assert edges_changed(store, graph)?
     update_edges(mut store, graph)?
-    assert !edges_changed(store, graph)
+    assert !edges_changed(store, graph)?
     let app = store.rows.get("random_uuid.app")?
     let inst = required(app, "instances")?.at(0)?
     assert string_field(inst, "private")? == "AP8="
@@ -137,5 +138,12 @@ test "malformed state is never treated as an empty workspace" {
             false
         } catch { Problem { message } => message.contains("cannot decode"), _ => ? }
         assert invalid
+    }
+}
+
+priv fn parse(source: str) -> Config fails { Problem } {
+    provide { std.sys.MemFs } {
+        let inputs: Map<str, Expr> = Map.new()
+        expand(parse_unit(source)?, inputs)?
     }
 }

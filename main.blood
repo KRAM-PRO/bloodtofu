@@ -27,15 +27,15 @@ pub fn main() -> u8 {
 }
 
 priv fn run(args: Vec<str>) needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { Problem, std.sys.IoError } {
-    if args.len() == 1 && args[0] == "--version" { return say("BloodTofu v0.2.0")? }
+    if args.len() == 1 && args[0] == "--version" { return say("BloodTofu v0.3.0")? }
     if args.is_empty() || args[0] == "--help" || args[0] == "help" {
-        return say("BloodTofu v0.2.0 | hashicorp/random v$VERSION\nUsage: btofu init | schema | validate | plan | apply | destroy --yes | migrate-state")?
+        return say("BloodTofu v0.3.0 | hashicorp/random v$VERSION\nUsage: btofu init | schema | validate | plan | apply [--yes] | destroy --yes | migrate-state\nInputs: -var name=value | -var-file path")?
     }
     let cmd = args[0].clone()
     let supported: Vec<str> = ["init", "schema", "validate", "plan", "apply", "migrate-state"]
     if cmd == "destroy" {
-        if args.len() != 2 || args[1] != "--yes" { fail problem("confirm deletion with btofu destroy --yes") }
-    } else if args.len() != 1 || !supported.contains(cmd) {
+        if args.len() < 2 || args[1] != "--yes" { fail problem("confirm deletion with btofu destroy --yes") }
+    } else if !supported.contains(cmd) || ((cmd == "init" || cmd == "schema") && args.len() != 1) {
         fail problem("unknown command or arguments. See btofu --help")
     }
     if !std.sys.Fs.exists(DATA)? { std.sys.Fs.create_dir_mode(DATA, 0o700)? }
@@ -70,5 +70,5 @@ priv fn run(args: Vec<str>) needs { std.sys.Random, std.sys.Env, std.sys.Fs, std
     if cmd == "schema" {
         return say("hashicorp/random v$VERSION (tfplugin5)\n${std.text.join(schema, ", ")}")?
     }
-    execute(mut rpc, fd, cmd, load_config()?, types)?
+    execute(mut rpc, fd, cmd, load_config(args)?, types, args.len() > 1 && args[1] == "--yes")?
 }

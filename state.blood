@@ -22,7 +22,7 @@ pub fn new_store() -> Store needs { std.sys.Random } fails { Problem } {
     let lineage = std.Uuid.v4() catch { _ => fail problem("failed to create state lineage") }
     let obj = std.json.object()
     obj.push("version", std.json.Value.from_u64(4))
-    obj.push("terraform_version", text_value("0.2.0"))
+    obj.push("terraform_version", text_value("0.3.0"))
     obj.push("serial", std.json.Value.from_u64(0))
     obj.push("lineage", text_value(lineage.text()))
     obj.push("resources", list_value([]))
@@ -53,44 +53,54 @@ pub fn parse_store(root: std.json.Value, types: Map<str, Schema>) -> Store fails
     let store = Store { base: root.clone(), exists: true }
     for row in elements(required(root, "resources")?)? {
         let _ = keys_of(row)?
-        if string_field(row, "mode")? != "managed" || string_field(row, "provider")? != SOURCE || row.get_view("module").is_some() {
-            fail problem("unsupported state. Only root hashicorp/random resources with the default provider are accepted")
+        if string_field(row, "mode")? != "managed" || string_field(row, "provider")? != SOURCE {
+            fail problem("unsupported state. Only hashicorp/random resources with the default provider are accepted")
         }
         let kind = string_field(row, "type")?
-        let name = string_field(row, "name")?
-        let addr = "$kind.$name"
+        let group = row_group(row)?
         let spec = resolve_schema(types, kind)?
         let instances = elements(required(row, "instances")?)?
-        if instances.len() != 1 || store.rows.contains(addr) { fail problem("expected one instance per address") }
-        let inst = instances[0].clone()
-        let _ = keys_of(inst)?
-        for key in ["index_key", "deposed", "status", "attributes_flat"] {
-            if inst.get_view(key).is_some() { fail problem("unsupported instance metadata '$key'") }
-        }
-        if unsigned(inst, "schema_version")? != spec.version { fail problem("incompatible resource schema for $addr") }
-        let vals = state_values(required(inst, "attributes")?, spec)?
-        let private_text = if inst.get_view("private").is_some() { string_field(inst, "private")? } else { "" }
-        let opaque = std.enc.base64_decode_vec(private_text, .Standard) catch { _ => fail problem("invalid provider-private bytes") }
-        let deps: Vec<str> = []
-        for v in elements(inst.get("dependencies") ?? list_value([]))? {
-            let .Some(dep) = v.as_str() else { fail problem("invalid state dependency") }
-            deps.push(move dep)
-        }
-        for path in elements(inst.get("sensitive_attributes") ?? list_value([]))? {
-            let steps = elements(path)?
-            if steps.is_empty() || string_field(steps[0], "type")? != "get_attr" {
-                fail problem("unsupported sensitivity path")
+        if instances.is_empty() { fail problem("resource group has no instances") }
+        let shape = ""
+        for inst in instances {
+            let key = inst.get("index_key") ?? std.json.Value.Null
+            let current = if key.is_str() { "each" } else if key.as_u64().is_some() { "count" }
+                else if key.is_null() && inst.get_view("index_key").is_none() { "single" }
+                else { fail problem("invalid state index_key") }
+            if !shape.is_empty() && shape != current { fail problem("mixed instance key types") }
+            shape = current
+            let addr = "$group${suffix(key)}"
+            if store.rows.contains(addr) { fail problem("duplicate instance in state") }
+            let _ = keys_of(inst)?
+            for key in ["deposed", "status", "attributes_flat"] {
+                if inst.get_view(key).is_some() { fail problem("unsupported instance metadata '$key'") }
             }
-            let key = string_field(steps[0], "value")?
-            store.marked.push("$addr.$key")
+            if unsigned(inst, "schema_version")? != spec.version { fail problem("incompatible resource schema for $addr") }
+            let vals = state_values(required(inst, "attributes")?, spec)?
+            let private_text = if inst.get_view("private").is_some() { string_field(inst, "private")? } else { "" }
+            let opaque = std.enc.base64_decode_vec(private_text, .Standard) catch { _ => fail problem("invalid provider-private bytes") }
+            let deps: Vec<str> = []
+            for v in elements(inst.get("dependencies") ?? list_value([]))? {
+                let .Some(dep) = v.as_str() else { fail problem("invalid state dependency") }
+                deps.push(move dep)
+            }
+            for path in elements(inst.get("sensitive_attributes") ?? list_value([]))? {
+                let steps = elements(path)?
+                if steps.is_empty() || string_field(steps[0], "type")? != "get_attr" {
+                    fail problem("unsupported sensitivity path")
+                }
+                let key = string_field(steps[0], "value")?
+                store.marked.push("$addr.$key")
+            }
+            deps.sort()
+            store.edges.insert(addr.clone(), move deps)
+            store.private_data.insert(addr.clone(), move opaque)
+            store.values.insert(addr.clone(), move vals)
+            let item = with_instances(row, [inst.clone()])?
+            store.rows.insert(move addr, move item)
         }
-        deps.sort()
-        store.edges.insert(addr.clone(), move deps)
-        store.private_data.insert(addr.clone(), move opaque)
-        store.values.insert(addr.clone(), move vals)
-        store.rows.insert(move addr, row.clone())
     }
-    let _ = order_graph(store.edges)?
+    let _ = saved_order(store)?
     store
 }
 
@@ -122,15 +132,17 @@ priv fn sensitive_paths(schema: Schema, tainted: bool) -> std.json.Value {
 
 pub fn record(mut store: Store, node: Resource, spec: Schema, graph: Graph, snapshot: Snapshot) fails { Problem } {
     let addr = node.address()
-    let deps = graph.closure.get(addr) ?? []
+    let deps = saved_deps(graph, addr)?
     let attrs = state_values(materialize(unpack(snapshot)?)?, spec)?
     let inst = std.json.object()
+    if !node.key.is_null() { inst.push("index_key", node.key) }
     inst.push("schema_version", std.json.Value.from_u64(spec.version))
     inst.push("attributes", attrs)
     inst.push("sensitive_attributes", sensitive_paths(spec, graph.tainted.contains(addr)))
     if !snapshot.opaque.is_empty() { inst.push("private", text_value(std.enc.base64_str(snapshot.opaque, .Standard))) }
     if !deps.is_empty() { inst.push("dependencies", strings(deps)) }
     let resource = std.json.object()
+    if !node.scope.is_empty() { resource.push("module", text_value(node.scope[0..node.scope.len() - 1].clone())) }
     resource.push("mode", text_value("managed"))
     resource.push("type", text_value(node.kind))
     resource.push("name", text_value(node.name))
@@ -159,13 +171,7 @@ pub fn checkpoint(mut store: Store, outputs: std.json.Value)
     if store.exists && read_json(STATE)? != store.base { fail problem("state changed since load") }
     let serial = unsigned(store.base, "serial")?
     if serial >= 4_294_967_295 { fail problem("state serial overflow") }
-    let batch: Vec<std.json.Value> = []
-    let keys = store.rows.keys_view().to_vec()
-    keys.sort()
-    for key in keys {
-        let row = store.rows.get(key) catch { _ => fail problem("missing state record") }
-        batch.push(move row)
-    }
+    let batch = group_instances(store)?
     let patch = std.json.object()
     patch.push("serial", std.json.Value.from_u64(serial + 1))
     patch.push("resources", list_value(move batch))
@@ -184,10 +190,11 @@ pub fn checkpoint(mut store: Store, outputs: std.json.Value)
 
 // The graph can change even when no provider attributes change. Keep existing
 // instance metadata, including provider-private data and sensitive paths.
-pub fn edges_changed(store: Store, graph: Graph) -> bool {
+pub fn edges_changed(store: Store, graph: Graph) -> bool fails { Problem } {
     for addr in store.rows.keys_view() {
+        if !graph.closure.contains(addr) { continue }
         let before = store.edges.get(addr) ?? []
-        let after = graph.closure.get(addr) ?? []
+        let after = saved_deps(graph, addr)?
         if before != after { return true }
     }
     false
@@ -196,7 +203,7 @@ pub fn edges_changed(store: Store, graph: Graph) -> bool {
 pub fn update_edges(mut store: Store, graph: Graph) fails { Problem } {
     for addr in graph.order {
         let before = store.edges.get(addr) ?? []
-        let after = graph.closure.get(addr) ?? []
+        let after = saved_deps(graph, addr)?
         if before == after { continue }
         let row = store.rows.get(addr) catch { _ => fail problem("missing resource record") }
         let inst = required(row, "instances")?.at(0) catch { _ => fail problem("missing resource instance") }
@@ -220,8 +227,10 @@ pub fn protect_saved(config: Config, store: Store, mut graph: Graph) fails { Pro
         }
     }
     for out in config.outputs {
-        if store.marked.contains(out.reference) || graph.tainted.contains(ref_address(out.reference)?) {
-            if !out.sensitive { fail problem("state marks output ${out.name} as sensitive") }
+        for path in out.refs {
+            if store.marked.contains(path) || graph.tainted.contains(ref_address(path)?) {
+                if !out.sensitive { fail problem("state marks output ${out.name} as sensitive") }
+            }
         }
     }
 }

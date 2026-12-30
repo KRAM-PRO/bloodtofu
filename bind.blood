@@ -1,0 +1,141 @@
+namespace bloodtofu
+
+// Bind scoped HCL expressions to individual resource addresses. A bound
+// expression can still depend on a value only known after a provider call.
+pub struct Scope {
+    pub prefix: str = ""
+    pub inputs: Map<str, Expr> = Map.new()
+    pub exports: Map<str, Expr> = Map.new()
+    pub instances: Map<str, Vec<str>> = Map.new()
+}
+
+pub struct Iteration {
+    pub key: std.json.Value = .Null
+    pub value: std.json.Value = .Null
+}
+
+pub struct Links {
+    pub refs: Vec<str> = []
+    pub secret: bool = false
+}
+
+pub fn inspect_expr(e: Expr, mut links: Links) {
+    match e {
+        .Literal(_) => {},
+        .Ref(path) => {
+            if !links.refs.contains(path) { links.refs.push(path.clone()) }
+        },
+        .Path { base, index, .. } => {
+            links.refs.push(base.clone())
+            for key in index { inspect_expr(key, mut links) }
+        },
+        .Call { name, args } => {
+            if name == "sensitive" { links.secret = true }
+            for a in args { inspect_expr(a, mut links) }
+        },
+        .Index(items) => { for item in items { inspect_expr(item, mut links) } },
+        .Template(parts) => { for p in parts { inspect_expr(p, mut links) } },
+        .Sequence(items) => { for item in items { inspect_expr(item, mut links) } },
+        .Dict { values, .. } => { for v in values { inspect_expr(v, mut links) } },
+    }
+}
+
+pub fn fixed_value(expr: Expr) -> std.json.Value fails { Problem } {
+    let details = Links {}
+    inspect_expr(expr, mut details)
+    if details.secret { fail problem("sensitive values cannot identify instances") }
+    if !details.refs.is_empty() { fail problem("instance keys and counts must be known before apply") }
+    let empty: Map<str, std.json.Value> = Map.new()
+    evaluate(expr, empty)?
+}
+
+pub fn bind_all(items: Vec<Expr>, scope: Scope, it: Iteration) -> Vec<Expr> from {} fails { Problem } {
+    let out: Vec<Expr> = []
+    for item in items { out.push(bind(item, scope, it)?) }
+    out
+}
+
+priv fn scoped_value(base: str, scope: Scope, it: Iteration) -> Expr fails { Problem } {
+    if base.starts_with("var.") {
+        return scope.inputs.get(base) catch { _ => fail problem("undeclared input $base") }
+    }
+    if base == "count.index" && it.key.is_number() { return .Literal(it.key.clone()) }
+    if it.key.is_str() {
+        if base == "each.key" { return .Literal(it.key.clone()) }
+        if base == "each.value" { return .Literal(it.value.clone()) }
+    }
+    fail problem("$base used outside the corresponding repetition block")
+}
+
+priv fn resolve_path(scope: Scope, base: str, instance: str, attr: str) -> Expr fails { Problem } {
+    if attr.is_empty() { fail problem("missing attribute for $base") }
+    if base.starts_with("module.") {
+        return scope.exports.get("$instance.$attr") catch { _ => fail problem("unknown module output $instance.$attr") }
+    }
+    .Ref("${scope.prefix}$instance.$attr")
+}
+
+pub fn bind(e: Expr, scope: Scope, it: Iteration) -> Expr from {} fails { Problem } {
+    match e {
+        .Literal(_) | .Ref(_) => e.clone(),
+        .Template(items) => .Template(bind_all(items, scope, it)?),
+        .Sequence(items) => .Sequence(bind_all(items, scope, it)?),
+        .Index(items) => .Index(bind_all(items, scope, it)?),
+        .Dict { names, values } => .Dict { names: names.clone(), values: bind_all(values, scope, it)? },
+        .Call { name, args } => .Call { name: name.clone(), args: bind_all(args, scope, it)? },
+        .Path { base, index, attr, splat } => {
+            if base.starts_with("var.") || base.starts_with("count.") || base.starts_with("each.") {
+                let v = scoped_value(base, scope, it)?
+                if splat { fail problem("splat expects a counted block") }
+                if !index.is_empty() { v = .Index([move v, bind(index[0], scope, it)?]) }
+                if !attr.is_empty() { v = .Index([move v, .Literal(text_value(attr))]) }
+                return v
+            }
+            if splat {
+                let addresses = scope.instances.get(base) catch { _ => fail problem("invalid splat on $base") }
+                let results: Vec<Expr> = []
+                for address in addresses {
+                    results.push(resolve_path(scope, base, address, attr)?)
+                }
+                return .Sequence(move results)
+            }
+            let key = if index.is_empty() { std.json.Value.Null } else { fixed_value(bind(index[0], scope, it)?)? }
+            if !index.is_empty() && key.as_u64().is_none() && !key.is_str() { fail problem("invalid instance index") }
+            resolve_path(scope, base, "$base${suffix(key)}", attr)?
+        },
+    }
+}
+
+priv fn is_set(expr: Expr) -> bool {
+    if expr is .Call { name, args } {
+        if name == "toset" { return true }
+        if name == "@coerce" && args.len() == 2 && args[1] is .Literal(ty) {
+            return (ty.at(0) ?? .Null) == text_value("set")
+        }
+    }
+    false
+}
+
+pub fn expand_keys(block: Resource, scope: Scope) -> Vec<Iteration> fails { Problem } {
+    let items: Vec<Iteration> = []
+    if block.args.lookup("count") is .Some(expr) {
+        let v = fixed_value(bind(expr, scope, Iteration {})?)?
+        let .Some(n) = v.as_u64() else { fail problem("count requires a non-negative integer") }
+        if n > 4096 { fail problem("count exceeds the 4096 instance limit") }
+        for i in 0..n { items.push(Iteration { key: std.json.Value.from_u64(i) }) }
+    } else if block.args.lookup("for_each") is .Some(expr) {
+        let bound = bind(expr, scope, Iteration {})?
+        let v = fixed_value(bound)?
+        if v.len() > 4096 { fail problem("for_each exceeds the 4096 instance limit") }
+        if v.is_object() {
+            let keys = keys_of(v)?
+            keys.sort()
+            for k in keys { items.push(Iteration { key: text_value(k), value: required(v, k)? }) }
+        } else if v.is_array() && is_set(bound) {
+            for key in elements(string_set(v)?)? {
+                items.push(Iteration { key: key.clone(), value: key.clone() })
+            }
+        } else { fail problem("for_each requires a map or set of strings. Use toset for a list") }
+    } else { items.push(Iteration {}) }
+    items
+}

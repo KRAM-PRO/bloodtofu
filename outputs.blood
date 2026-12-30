@@ -1,0 +1,97 @@
+namespace bloodtofu
+
+priv fn literal_type(v: std.json.Value) -> std.json.Value fails { Problem } {
+    if v.is_str() { return text_value("string") }
+    if v.is_number() { return text_value("number") }
+    if v.is_bool() { return text_value("bool") }
+    if v.is_null() { return text_value("dynamic") }
+    if v.is_array() {
+        let types: Vec<std.json.Value> = []
+        for item in elements(v)? { types.push(literal_type(item)?) }
+        return list_value([text_value("tuple"), list_value(move types)])
+    }
+    let obj = std.json.object()
+    for k in keys_of(v)? { obj.push(k, literal_type(required(v, k)?)?) }
+    list_value([text_value("object"), obj.finish()])
+}
+
+// The HCL constraint "any" has no concrete equivalent on disk.
+priv fn concrete_type(ty: std.json.Value, value: std.json.Value) -> std.json.Value fails { Problem } {
+    if ty == text_value("any") { return literal_type(value)? }
+    if !ty.is_array() { return ty.clone() }
+    let kind = ty.at(0) ?? .Null
+    let child = ty.at(1) ?? .Null
+    let example = if value.is_object() && value.len() > 0 {
+        let keys = keys_of(value)?
+        required(value, keys[0])?
+    } else { value.at(0) ?? .Null }
+    list_value([move kind, concrete_type(child, example)?])
+}
+
+// JSON alone cannot distinguish lists from tuples or maps from objects.
+// Retain the declared types when functions or outer expressions wrap them.
+priv fn has_kind(ty: std.json.Value, kind: str) -> bool {
+    (ty.at(0) ?? .Null) == text_value(kind)
+}
+
+pub fn output_type(expr: Expr, value: std.json.Value, config: Config, types: Map<str, Schema>,
+    values: Map<str, std.json.Value>) -> std.json.Value fails { Problem } {
+    if expr is .Ref(path) { return ref_attribute(config, types, path)?.ty }
+    if expr is .Sequence(items) {
+        let fields: Vec<std.json.Value> = []
+        for i in 0..items.len() {
+            fields.push(output_type(items[i], value.at(i) ?? .Null, config, types, values)?)
+        }
+        return list_value([text_value("tuple"), list_value(move fields)])
+    }
+    if expr is .Dict { names, values: items } {
+        let fields = std.json.object()
+        for i in 0..items.len() {
+            fields.push(names[i], output_type(items[i], required(value, names[i])?, config, types, values)?)
+        }
+        return list_value([text_value("object"), fields.finish()])
+    }
+    if expr is .Index(pair) && pair.len() == 2 {
+        let source = output_type(pair[0], evaluate(pair[0], values)?, config, types, values)?
+        let child = source.at(1) ?? .Null
+        if has_kind(source, "list") || has_kind(source, "map") { return child }
+        if has_kind(source, "tuple") || has_kind(source, "object") {
+            return select_value(child, evaluate(pair[1], values)?)?
+        }
+    }
+    if expr is .Call { name, args } {
+        if name == "sensitive" { return output_type(args[0], value, config, types, values)? }
+        if name == "@coerce" && args[1] is .Literal(ty) {
+            if ty == text_value("any") { return output_type(args[0], value, config, types, values)? }
+            return concrete_type(ty, value)?
+        }
+        if name == "sort" || name == "split" { return list_value([text_value("list"), text_value("string")]) }
+        if name == "toset" || name == "tolist" || name == "distinct" {
+            let item = if value.len() > 0 { literal_type(value.at(0) ?? .Null)? } else { text_value("dynamic") }
+            let source = output_type(args[0], evaluate(args[0], values)?, config, types, values)?
+            if has_kind(source, "list") || has_kind(source, "set") { item = source.at(1) ?? item }
+            let kind = if name == "toset" { "set" } else { "list" }
+            return list_value([text_value(kind), move item])
+        }
+        if name == "keys" || name == "values" || name == "lookup" {
+            let source = output_type(args[0], evaluate(args[0], values)?, config, types, values)?
+            if has_kind(source, "map") {
+                let item = if name == "keys" { text_value("string") } else { source.at(1) ?? .Null }
+                if name == "lookup" { return item }
+                return list_value([text_value("list"), move item])
+            }
+        }
+        if name == "concat" || name == "merge" {
+            let kind = if name == "concat" { "list" } else { "map" }
+            let first = output_type(args[0], evaluate(args[0], values)?, config, types, values)?
+            if has_kind(first, kind) {
+                for i in 1..args.len() {
+                    let next = output_type(args[i], evaluate(args[i], values)?, config, types, values)?
+                    if first != next { return literal_type(value)? }
+                }
+                return first
+            }
+        }
+    }
+    literal_type(value)?
+}
