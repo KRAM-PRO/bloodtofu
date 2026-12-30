@@ -1,0 +1,118 @@
+namespace bloodtofu
+
+// go-plugin's public protocol marker. It is the same constant in every tfplugin5 server.
+priv const PLUGIN_COOKIE: str = "TF_PLUGIN_MAGIC_COOKIE=d602bf8f470bc67ca7faa0386276bbdd4330efaf76d1a219cb4d6991ca9872b2"
+
+pub fn socket_path(line: str, dir: str) -> str fails { Problem } {
+    let parts = line.trim().split("|")
+    if parts.len() < 5 || parts[0] != "1" || parts[1] != "5" || parts[2] != "unix" || parts[4] != "grpc" {
+        fail problem("expected go-plugin 1 / tfplugin5 on a Unix socket")
+    }
+    if !parts[3].starts_with("$dir/") || parts[3].contains("/../") {
+        fail problem("socket outside private provider directory")
+    }
+    parts[3].clone()
+}
+
+pub fn start_provider(bin: str, dir: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin)
+    cmd.cwd = dir.clone()
+    cmd.env = .Some([PLUGIN_COOKIE, "PLUGIN_PROTOCOL_VERSIONS=5", "TMPDIR=$dir"])
+    // Trace logs can fill an unread pipe and block the plugin mid-RPC.
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .File { path: "$dir/plugin.log" }
+    std.sys.spawn_io(cmd, opts)?
+}
+
+pub fn handshake(mut child: std.sys.IoChild, dir: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 4096 {
+        if child.read_stdout_within(mut buf, 10_000_000_000)? == 0 { break }
+        let line = buf.to_str() catch { _ => fail problem("invalid handshake encoding") }
+        if line.contains("\n") { return socket_path(line.lines()[0], dir)? }
+    }
+    let errors = std.sys.Fs.read_text("$dir/plugin.log") ?? ""
+    fail problem("provider did not send a handshake: $errors")
+}
+
+pub struct Rpc {
+    pub trace: bool
+    priv conn: http.H2Conn
+    priv output: std.bytes.Bytes
+}
+
+pub fn Rpc.new(trace: bool) -> Rpc {
+    let output = std.bytes.Bytes.new()
+    let conn = http.H2Conn.open(.Client, http.H2Config {}, mut output)
+    Rpc { conn, output, trace }
+}
+
+// The provider advertises a Unix socket. Use Blood's buffered HTTP/2 codec
+// over that socket, with one outstanding unary call and a bounded read deadline.
+priv fn exchange(mut rpc: Rpc, fd: std.os.Fd, move req: http.H2Message) -> http.H2Message
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, http.H2Error, Problem } {
+    let id = rpc.conn.request(move req, mut rpc.output)?
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let input = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    loop {
+        if !rpc.output.is_empty() {
+            std.sys.Net.send(fd, rpc.output.view_of())?
+            rpc.output.clear()
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail problem("provider RPC timed out") }
+        if std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))? == 0 { continue }
+        input.clear()
+        if std.sys.Net.recv_upto(fd, mut input, 65536)? == 0 { fail problem("provider disconnected") }
+        let at: u64 = 0
+        let result: Option<http.H2Message> = .None
+        while at < input.len() {
+            let before = at
+            let event = rpc.conn.receive(input.view_of(), mut at, mut rpc.output)?
+            if at == before { fail problem("HTTP/2 receive stalled") }
+            let .Some(ev) = event else { continue }
+            match move ev {
+                .Message { stream, message } if stream == id => { result = .Some(move message) },
+                .Informational { .. } => {},
+                _ => fail problem("unexpected provider HTTP/2 event"),
+            }
+        }
+        if result is .Some(value) { return value }
+    }
+}
+
+priv fn unary_reply(reply: http.H2Message) -> Vec<u8> fails { grpc.Status, Problem } {
+    if reply.trailers.is_empty() {
+        let _ = grpc.parse_trailers_only(reply.headers)?.finish()?
+        fail problem("provider returned no message")
+    }
+    let head = grpc.parse_response_headers(reply.headers)?
+    let _ = grpc.parse_trailers(reply.trailers)?.require_status(head.http_status)?
+    let decoder = grpc.Deframer.new(head.encoding, grpc.EnvelopeLimits.default())
+    let messages: Vec<Vec<u8>> = []
+    decoder.feed(reply.body, mut messages)?
+    decoder.finish()?
+    if messages.len() != 1 { fail problem("expected a single provider response") }
+    messages[0].clone()
+}
+
+pub fn Rpc.call(mut rpc: Rpc, fd: std.os.Fd, method: str, payload: [u8]) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, Problem } {
+    try {
+        let options = grpc.CallOptions.default().with_timeout_ms(10000)
+        let headers = grpc.request_headers("/tfplugin5.Provider/$method", "http", "localhost", move options, 0)?
+        let body = grpc.frame_message(payload, .Identity, grpc.EnvelopeLimits.default())?
+        let reply = exchange(mut rpc, fd, http.H2Message { headers, body })?
+        unary_reply(reply)?
+    } catch {
+        grpc.Status { message, .. } => fail problem("$method: $message"),
+        http.H2Error { .. } => fail problem("$method: HTTP/2 protocol error"),
+        _ => ?,
+    }
+}

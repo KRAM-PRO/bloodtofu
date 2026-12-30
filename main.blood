@@ -1,0 +1,64 @@
+namespace bloodtofu
+
+pub struct Problem { pub message: str }
+
+pub fn problem(message: str) -> Problem { Problem { message: message.clone() } }
+
+pub fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run(std.os.args())?
+            0
+        } catch {
+            Problem { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                1
+            }
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("error: $path ${kind.message()}")
+                1
+            }
+        }
+    }
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { Problem, std.sys.IoError } {
+    if args.len() == 1 && args[0] == "--version" { return say("BloodTofu v0.1.0")? }
+    if args.is_empty() || args[0] == "--help" || args[0] == "help" {
+        return say("BloodTofu v0.1.0 | hashicorp/random v$VERSION\nUsage: btofu init | schema | validate | plan | apply | destroy --yes")?
+    }
+    let cmd = args[0].clone()
+    let supported: Vec<str> = ["init", "schema", "validate", "plan", "apply"]
+    if cmd == "destroy" {
+        if args.len() != 2 || args[1] != "--yes" { fail problem("confirm deletion with btofu destroy --yes") }
+    } else if args.len() != 1 || !supported.contains(cmd) {
+        fail problem("unknown command or arguments. See btofu --help")
+    }
+    if !std.sys.Fs.exists(DATA)? { std.sys.Fs.create_dir_mode(DATA, 0o700)? }
+    if !(std.sys.Fs.stat(DATA)?.kind is .Dir) { fail problem("unsafe data directory") }
+    let lock = std.sys.Fs.open("$DATA/lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { _ => fail problem("workspace is locked") }
+    if cmd == "init" { return init_provider()? }
+    let tmp = std.r#test.TempDir.new_in("/tmp", "btofu")?
+    defer tmp.close()?
+    let dir = tmp.path()
+    let bin = extract_provider(dir)?
+    let child = start_provider(bin, dir)?
+    defer child.abort()
+    let path = handshake(mut child, dir)?
+    let fd = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close(move fd)?
+    let peer = std.sys.Unix.peer(fd)?
+    if (peer.pid() ?? 0).to_i64() != child.pid().to_i64() { fail problem("unexpected provider socket owner") }
+    let rpc = Rpc.new((std.sys.Env.var("BTOFU_TRACE") ?? "") == "1")
+    let schema = resource_types(mut rpc, fd)?
+    if cmd == "schema" {
+        return say("hashicorp/random v$VERSION (tfplugin5)\n${std.text.join(schema, ", ")}")?
+    }
+    execute(mut rpc, fd, cmd, load_config()?)?
+}

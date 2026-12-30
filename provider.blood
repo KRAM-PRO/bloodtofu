@@ -1,0 +1,123 @@
+namespace bloodtofu
+
+// Field numbers follow OpenTofu's tfplugin5 protocol. DynamicValue wraps
+// MessagePack in field 1. Keep planned values opaque, including unknowns.
+pub fn dynamic(value: msgpack.Value) -> Vec<u8> fails { Problem } {
+    let packed = msgpack.encode_value(value) catch { _ => fail problem("failed to encode resource") }
+    let writer = proto.Writer.new()
+    writer.bytes(1, packed)
+    writer.finish()
+}
+
+priv fn fields(data: [u8], tag: u32) -> Vec<Vec<u8>> fails { Problem } {
+    try {
+        let reader = proto.Reader.new(data, proto.Options {})?
+        let found: Vec<Vec<u8>> = []
+        loop {
+            let .Some(f) = reader.next(data)? else { break }
+            if f.number() == tag { found.push(reader.bytes(data, f)?) }
+        }
+        found
+    } catch { _ => fail problem("malformed tfplugin5 response") }
+}
+
+pub fn part(data: [u8], tag: u32) -> Vec<u8> fails { Problem } {
+    let all = fields(data, tag)?
+    if all.len() > 1 { fail problem("duplicate provider field $tag") }
+    if all.is_empty() { return [] }
+    all[0].clone()
+}
+
+priv fn check_diagnostic(data: [u8]) needs { std.sys.Stdio } fails { Problem } {
+    let severity: i32 = 0
+    try {
+        let reader = proto.Reader.new(data, proto.Options {})?
+        loop {
+            let .Some(f) = reader.next(data)? else { break }
+            if f.number() == 1 { severity = reader.enum_i32(data, f)? }
+        }
+    } catch { _ => fail problem("malformed provider diagnostic") }
+    let summary = std.text.from_utf8_lossy(part(data, 2)?)
+    let detail = std.text.from_utf8_lossy(part(data, 3)?)
+    if severity != 2 { fail problem("provider: $summary $detail") }
+    std.sys.Stdio.eprintln("warning: $summary $detail")
+}
+
+priv fn invoke(mut rpc: Rpc, fd: std.os.Fd, method: str, data: [u8], diagnostics: u32) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, Problem } {
+    if rpc.trace { std.sys.Stdio.eprintln("rpc: $method") }
+    let reply = rpc.call(fd, method, data)?
+    for item in fields(reply, diagnostics)? { check_diagnostic(item)? }
+    reply
+}
+
+pub fn resource_types(mut rpc: Rpc, fd: std.os.Fd) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, Problem } {
+    let schema = invoke(mut rpc, fd, "GetSchema", [], 4)?
+    let types: Vec<str> = []
+    for entry in fields(schema, 2)? {
+        types.push(std.text.from_utf8_lossy(part(entry, 1)?))
+    }
+    if !types.contains("random_pet") { fail problem("provider lacks random_pet") }
+    types.sort()
+    types
+}
+
+pub fn configure(mut rpc: Rpc, fd: std.os.Fd, config: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, Problem } {
+    let prep = proto.Writer.new()
+    prep.message(1, dynamic(.Map([]))?)
+    let reply = invoke(mut rpc, fd, "PrepareProviderConfig", prep.view_of(), 2)?
+    let setup = proto.Writer.new()
+    setup.string(1, "0.1.0")
+    setup.message(2, part(reply, 1)?)
+    let _ = invoke(mut rpc, fd, "Configure", setup.view_of(), 1)?
+    let check = proto.Writer.new()
+    check.string(1, "random_pet")
+    check.message(2, config)
+    let _ = invoke(mut rpc, fd, "ValidateResourceTypeConfig", check.view_of(), 1)?
+}
+
+@derive(std.Json)
+pub struct Snapshot {
+    pub value: Vec<u8>
+    pub opaque: Vec<u8>
+}
+
+pub fn refresh(mut rpc: Rpc, fd: std.os.Fd, prior: Snapshot) -> Snapshot
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, Problem } {
+    let read = proto.Writer.new()
+    read.string(1, "random_pet")
+    read.message(2, prior.value)
+    read.bytes(3, prior.opaque)
+    let reply = invoke(mut rpc, fd, "ReadResource", read.view_of(), 2)?
+    Snapshot { value: part(reply, 1)?, opaque: part(reply, 3)? }
+}
+
+pub fn change(mut rpc: Rpc, fd: std.os.Fd, prior: Snapshot, target: Snapshot, config: [u8], apply: bool) -> Snapshot
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, Problem } {
+    let req = proto.Writer.new()
+    req.string(1, "random_pet")
+    req.message(2, prior.value)
+    req.message(3, target.value)
+    req.message(4, config)
+    if apply {
+        req.bytes(5, target.opaque)
+        let res = invoke(mut rpc, fd, "ApplyResourceChange", req.view_of(), 3)?
+        return Snapshot { value: part(res, 1)?, opaque: part(res, 2)? }
+    }
+    req.bytes(5, prior.opaque)
+    let res = invoke(mut rpc, fd, "PlanResourceChange", req.view_of(), 4)?
+    if !fields(res, 2)?.is_empty() { fail problem("replacement required. Destroy the old pet explicitly first") }
+    Snapshot { value: part(res, 1)?, opaque: part(res, 3)? }
+}
+
+pub fn unpack(snapshot: Snapshot) -> msgpack.Value fails { Problem } {
+    let packed = part(snapshot.value, 1)?
+    msgpack.decode_value(packed) catch { _ => fail problem("invalid MessagePack state") }
+}

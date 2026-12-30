@@ -1,0 +1,100 @@
+namespace bloodtofu
+
+pub const DATA: str = ".bloodtofu"
+pub const VERSION: str = "3.9.1"
+priv const REGISTRY: str = "https://registry.opentofu.org"
+priv const RELEASE: str = "https://github.com/opentofu/terraform-provider-random/releases/download"
+
+pub struct Platform { pub os: str, pub arch: str, pub digest: str }
+
+// Pinned from the signed terraform-provider-random_3.9.1_SHA256SUMS.
+pub fn platform_for(host: str) -> Platform fails { Problem } {
+    match host {
+        "Darwin arm64" => Platform { os: "darwin", arch: "arm64", digest: "a2259540854d5f699c36b89244fb202ebb2c219b64669a51072687d04fb47152" },
+        "Darwin x86_64" => Platform { os: "darwin", arch: "amd64", digest: "aaa51d905b0e80a28e02f9bee2cf6c91ffade7389d77ab9198aa12809ed04955" },
+        "Linux aarch64" | "Linux arm64" => Platform { os: "linux", arch: "arm64", digest: "09aaf19b0d22726d2378e0e89fbbefc183494d7bd585759d6c4e69ba50951a2f" },
+        "Linux x86_64" => Platform { os: "linux", arch: "amd64", digest: "624fb6ed552abc34a5aaac41e76a373da65ac08e524b09b672f29c60e6ac896a" },
+        _ => fail problem("unsupported platform: $host"),
+    }
+}
+
+pub fn platform() -> Platform needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command("/usr/bin/uname")
+    cmd.args = ["-sm"]
+    let out = std.sys.Process.run(cmd) catch { _ => fail problem("cannot identify platform") }
+    platform_for(out.stdout.trim())?
+}
+
+pub fn save(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, mode)?
+    try {
+        file.write_all(bytes)?
+    } catch { e => {
+        file.abort()
+        fail e
+    } }
+    file.commit()?
+}
+
+// HTTPS uses the host trust store. No shell, curl config file or registry-supplied commands.
+priv fn fetch(url: str, limit: u64) -> Vec<u8> needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = ["-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "75", "--max-filesize", "$limit", url.clone()]
+    cmd.timeout_ns = 80_000_000_000
+    let out = std.sys.run_bytes(cmd, limit)?
+    if out.truncated || out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail problem("download failed: $url (${std.text.from_utf8_lossy(out.stderr)})")
+    }
+    out.stdout
+}
+
+priv fn field(bytes: [u8], key: str) -> str fails { Problem } {
+    try { std.json.Cursor.new(bytes).field(key)?.as_str()? }
+    catch { _ => fail problem("invalid registry field '$key'") }
+}
+
+pub fn check_package(bytes: [u8], p: Platform) fails { Problem } {
+    let digest = std.enc.hex_str(std.crypto.sha256(bytes))
+    if digest != p.digest { fail problem("provider SHA-256 mismatch. Run btofu init to fetch a clean copy") }
+}
+
+pub fn cache_path(p: Platform) -> str {
+    "$DATA/random-${VERSION}-${p.os}-${p.arch}.zip"
+}
+
+pub fn init_provider() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let p = platform()?
+    say("Resolving registry.opentofu.org/hashicorp/random v$VERSION (${p.os}/${p.arch})")?
+    let discovery = fetch("$REGISTRY/.well-known/terraform.json", 65536)?
+    if field(discovery, "providers.v1")? != "/v1/providers/" { fail problem("unexpected provider service") }
+    let meta = fetch("$REGISTRY/v1/providers/hashicorp/random/$VERSION/download/${p.os}/${p.arch}", 262144)?
+    let name = "terraform-provider-random_${VERSION}_${p.os}_${p.arch}.zip"
+    let url = field(meta, "download_url")?
+    if field(meta, "shasum")? != p.digest || url != "$RELEASE/v$VERSION/$name" {
+        fail problem("registry metadata disagrees with pinned release")
+    }
+    let bytes = fetch(url, 16_777_216)?
+    check_package(bytes, p)?
+    save(cache_path(p), bytes, 0o600)?
+    say("Verified SHA-256 ${p.digest}")?
+}
+
+pub fn extract_provider(dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let p = platform()?
+    let path = cache_path(p)
+    if !std.sys.Fs.exists(path)? { fail problem("missing provider. Run btofu init") }
+    let info = std.sys.Fs.stat(path)?
+    if !(info.kind is .File) || info.len > 16_777_216 { fail problem("invalid provider cache file") }
+    let bytes = std.sys.Fs.read(path)?
+    check_package(bytes, p)?
+    let archive = zip.Archive.from_bytes(bytes) catch { _ => fail problem("invalid provider ZIP") }
+    for entry in archive.entries() {
+        if entry.path == "terraform-provider-random" {
+            let bin = archive.bytes(entry.path, zip.Options.default()) catch { _ => fail problem("cannot extract provider") }
+            let target = "$dir/random"
+            save(target, bin, 0o700)?
+            return target
+        }
+    }
+    fail problem("provider executable missing from package")
+}

@@ -1,0 +1,17 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/bloodtofu
+/btofu
+.bloodtofu/
+.terraform/
+*.tfstate*
+*.tfvars
+*.tfvars.json
+.env
+.DS_Store
