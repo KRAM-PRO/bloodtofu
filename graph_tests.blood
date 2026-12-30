@@ -1,0 +1,141 @@
+namespace bloodtofu
+
+test "parses maps, lists, interpolated and bare references across declarations" {
+    let c = parse(r#"
+        resource "random_id" "x" {
+            prefix = "key-${random_pet.name.id}"
+            byte_length = random_integer.size.result
+            keepers = { scope = random_uuid.scope.result }
+            depends_on = [random_string.seed]
+        }
+    "#)?
+    let x = c.resources.get("random_id.x")?
+    assert x.deps.len() == 4
+    let known: Map<str, std.json.Value> = Map.new()
+    known.insert("random_pet.name", std.json.Value.parse(r#"{"id":"calm-owl"}"#)?)
+    known.insert("random_integer.size", std.json.Value.parse(r#"{"result":4}"#)?)
+    known.insert("random_uuid.scope", std.json.Value.parse(r#"{"result":"abc"}"#)?)
+    assert evaluate(x.args.get("prefix")?, known)? == text_value("key-calm-owl")
+    assert evaluate(x.args.get("byte_length")?, known)? == std.json.Value.from_u64(4)
+    assert evaluate(x.args.get("keepers")?, known)? == std.json.Value.parse(r#"{"scope":"abc"}"#)?
+}
+
+test "sorts a diamond declared in reverse order" {
+    let graph: Map<str, Vec<str>> = Map.new()
+    graph.insert("d", ["b", "c"])
+    graph.insert("b", ["a"])
+    graph.insert("c", ["a"])
+    graph.insert("a", [])
+    assert std.text.join(order_graph(graph)?, ",") == "a,b,c,d"
+}
+
+test "rejects cycles and unresolved addresses" {
+    let graph: Map<str, Vec<str>> = Map.new()
+    graph.insert("a", ["b"])
+    assert (try order_graph(graph)).is_err()
+    graph.insert("b", ["a"])
+    assert (try order_graph(graph)).is_err()
+}
+
+test "invalid syntax fails closed" {
+    for s in [
+        "",
+        r#"resource "random_uuid" "x" {} resource "random_uuid" "x" {}"#,
+        r#"resource "random_pet" "x" { length = 2 length = 1 }"#,
+        r#"resource "random_pet" "x" { length = var.count }"#,
+        r#"resource "random_pet" "x" { prefix = "${bad}" }"#,
+        r#"resource "random_pet" "x" { prefix = "unterminated }"#,
+        r#"resource "random_pet" "x" {} terraform { required_providers { random = { source = "other/random" version = "3.9.1" } } }"#,
+    ] { assert (try parse(s)).is_err() }
+}
+
+test "round trip JSON values through msgpack with signed numbers" {
+    let value = std.json.Value.parse(r#"{"a":[1,-2,"value",null,true],"b":{"c":"ok"}}"#)?
+    let wire = dynamic(pack_json(value)?)?
+    let snap = Snapshot { value: wire, opaque: [] }
+    assert materialize(unpack(snap)?)? == value
+}
+
+test "state refuses duplicate keys, partial data and unknown formats" {
+    let types: Map<str, Schema> = Map.new()
+    for s in [r#"{"version":4,"version":3}"#,r#"{"version":4}"#,r#"{"version":5}"#] {
+        assert (try parse_store(std.json.Value.parse(s)?, types)).is_err()
+    }
+}
+
+test "checkpoint preserves lineage, private extensions and the initial backup" {
+    provide { std.sys.MemFs } {
+        let start = std.json.Value.parse(r#"{"version":4,"terraform_version":"1.13.14","lineage":"test","serial":57,"outputs":{},"resources":[],"meta":"preserve"}"#)?
+        let types: Map<str, Schema> = Map.new()
+        let store = parse_store(start, types)?
+        save(STATE, start.encode(), 0o600)?
+        checkpoint(mut store, std.json.object().finish())?
+        checkpoint(mut store, std.json.object().finish())?
+        let after = read_json(STATE)?
+        assert unsigned(after, "serial")? == 59
+        assert string_field(after, "lineage")? == "test"
+        assert string_field(after, "meta")? == "preserve"
+        assert read_json("$STATE.backup")? == start
+    }
+}
+
+test "concurrent state edits stop a checkpoint" {
+    provide { std.sys.MemFs } {
+        let root = std.json.Value.parse(r#"{"version":4,"terraform_version":"1.13.14","lineage":"test","serial":2,"outputs":{},"resources":[]}"#)?
+        let types: Map<str, Schema> = Map.new()
+        let store = parse_store(root, types)?
+        save(STATE, "{}", 0o600)?
+        let refused = try {
+            checkpoint(mut store, std.json.object().finish())?
+            false
+        } catch { Problem { message } => message.contains("state changed"), _ => ? }
+        assert refused
+        assert read_json(STATE)? == std.json.object().finish()
+    }
+}
+
+test "private bytes and metadata survive dependency editing" {
+    let source = r#"{
+        "version":4, "terraform_version":"1.13.14", "lineage":"test", "serial":1, "outputs":{},
+        "resources":[
+            {"type":"random_uuid","name":"dep","mode":"managed",
+             "provider":"provider[\"registry.opentofu.org/hashicorp/random\"]",
+             "instances":[{"schema_version":0,"attributes":{"id":"a"}}]},
+            {"type":"random_uuid","name":"app","mode":"managed",
+             "provider":"provider[\"registry.opentofu.org/hashicorp/random\"]",
+             "instances":[{"schema_version":0,"attributes":{"id":"b"},"private":"AP8=",
+                 "sensitive_attributes":[[{"type":"get_attr","value":"id"}]]}]}
+        ]
+    }"#
+    let types: Map<str, Schema> = Map.new()
+    let id = Attribute { name: "id", ty: text_value("string"), mandatory: false, optional: false, computed: true, sensitive: false }
+    types.insert("random_uuid", Schema { version: 0, attrs: [id] })
+    let store = parse_store(std.json.Value.parse(source)?, types)?
+    let conf = parse(r#"
+        resource "random_uuid" "app" { depends_on = [random_uuid.dep] }
+        resource "random_uuid" "dep" {}
+        output "id" { value = random_uuid.app.id }
+    "#)?
+    let graph = analyze(conf, types)?
+    assert (try protect_saved(conf, store, mut graph)).is_err()
+    assert edges_changed(store, graph)
+    update_edges(mut store, graph)?
+    assert !edges_changed(store, graph)
+    let app = store.rows.get("random_uuid.app")?
+    let inst = required(app, "instances")?.at(0)?
+    assert string_field(inst, "private")? == "AP8="
+    let raw = snapshot_of(store, "random_uuid.app")?
+    assert raw.opaque.len() == 2 && raw.opaque[0] == 0 && raw.opaque[1] == 255
+    assert required(inst, "sensitive_attributes")?.len() == 1
+}
+
+test "malformed state is never treated as an empty workspace" {
+    provide { std.sys.MemFs } {
+        save(STATE, "{", 0o600)?
+        let invalid = try {
+            let _ = read_json(STATE)?
+            false
+        } catch { Problem { message } => message.contains("cannot decode"), _ => ? }
+        assert invalid
+    }
+}

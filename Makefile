@@ -1,4 +1,4 @@
-.PHONY: build check integration
+.PHONY: build check integration interop
 
 build:
 	blood build -o btofu
@@ -10,3 +10,6 @@ check:
 
 integration: build
 	sh tests/integration.sh
+
+interop: build
+	sh tests/interop.sh

@@ -1,0 +1,227 @@
+namespace bloodtofu
+
+pub const STATE: str = "terraform.tfstate"
+pub const LEGACY: str = ".bloodtofu/state.json"
+pub const TOFU_LOCK: str = ".terraform.tfstate.lock.info"
+priv const SOURCE: str = r#"provider["registry.opentofu.org/hashicorp/random"]"#
+
+// Retain the original object for metadata and preserve existing instance
+// records, including provider-private bytes, even on a partial apply.
+pub struct Store {
+    pub base: std.json.Value
+    pub rows: Map<str, std.json.Value> = Map.new()
+    pub values: Map<str, std.json.Value> = Map.new()
+    pub private_data: Map<str, Vec<u8>> = Map.new()
+    pub edges: Map<str, Vec<str>> = Map.new()
+    pub marked: Vec<str> = []
+    pub exists: bool = false
+    pub backed_up: bool = false
+}
+
+pub fn new_store() -> Store needs { std.sys.Random } fails { Problem } {
+    let lineage = std.Uuid.v4() catch { _ => fail problem("failed to create state lineage") }
+    let obj = std.json.object()
+    obj.push("version", std.json.Value.from_u64(4))
+    obj.push("terraform_version", text_value("0.2.0"))
+    obj.push("serial", std.json.Value.from_u64(0))
+    obj.push("lineage", text_value(lineage.text()))
+    obj.push("resources", list_value([]))
+    obj.push("outputs", std.json.object().finish())
+    obj.push("check_results", .Null)
+    Store { base: obj.finish() }
+}
+
+pub fn state_values(attrs: std.json.Value, schema: Schema) -> std.json.Value fails { Problem } {
+    if keys_of(attrs)?.len() != schema.attrs.len() { fail problem("state does not match provider schema") }
+    for attr in schema.attrs {
+        let v = required(attrs, attr.name)?
+        if (v.is_null() && (attr.mandatory || (attr.computed && !attr.optional))) || convert(v, attr.ty)? != v {
+            fail problem("invalid state attribute '${attr.name}'")
+        }
+    }
+    attrs.clone()
+}
+
+pub fn parse_store(root: std.json.Value, types: Map<str, Schema>) -> Store fails { Problem } {
+    let _ = keys_of(root)?
+    if unsigned(root, "version")? != 4 { fail problem("expected unencrypted OpenTofu state v4") }
+    let _ = unsigned(root, "serial")?
+    if string_field(root, "lineage")?.is_empty() { fail problem("missing state lineage") }
+    let _ = string_field(root, "terraform_version")?
+    let _ = keys_of(required(root, "outputs")?)?
+    if !(root.get("check_results") ?? .Null).is_null() { fail problem("state contains unsupported check results") }
+    let store = Store { base: root.clone(), exists: true }
+    for row in elements(required(root, "resources")?)? {
+        let _ = keys_of(row)?
+        if string_field(row, "mode")? != "managed" || string_field(row, "provider")? != SOURCE || row.get_view("module").is_some() {
+            fail problem("unsupported state. Only root hashicorp/random resources with the default provider are accepted")
+        }
+        let kind = string_field(row, "type")?
+        let name = string_field(row, "name")?
+        let addr = "$kind.$name"
+        let spec = resolve_schema(types, kind)?
+        let instances = elements(required(row, "instances")?)?
+        if instances.len() != 1 || store.rows.contains(addr) { fail problem("expected one instance per address") }
+        let inst = instances[0].clone()
+        let _ = keys_of(inst)?
+        for key in ["index_key", "deposed", "status", "attributes_flat"] {
+            if inst.get_view(key).is_some() { fail problem("unsupported instance metadata '$key'") }
+        }
+        if unsigned(inst, "schema_version")? != spec.version { fail problem("incompatible resource schema for $addr") }
+        let vals = state_values(required(inst, "attributes")?, spec)?
+        let private_text = if inst.get_view("private").is_some() { string_field(inst, "private")? } else { "" }
+        let opaque = std.enc.base64_decode_vec(private_text, .Standard) catch { _ => fail problem("invalid provider-private bytes") }
+        let deps: Vec<str> = []
+        for v in elements(inst.get("dependencies") ?? list_value([]))? {
+            let .Some(dep) = v.as_str() else { fail problem("invalid state dependency") }
+            deps.push(move dep)
+        }
+        for path in elements(inst.get("sensitive_attributes") ?? list_value([]))? {
+            let steps = elements(path)?
+            if steps.is_empty() || string_field(steps[0], "type")? != "get_attr" {
+                fail problem("unsupported sensitivity path")
+            }
+            let key = string_field(steps[0], "value")?
+            store.marked.push("$addr.$key")
+        }
+        deps.sort()
+        store.edges.insert(addr.clone(), move deps)
+        store.private_data.insert(addr.clone(), move opaque)
+        store.values.insert(addr.clone(), move vals)
+        store.rows.insert(move addr, row.clone())
+    }
+    let _ = order_graph(store.edges)?
+    store
+}
+
+pub fn load_store(types: Map<str, Schema>) -> Store
+    needs { std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
+    if std.sys.Fs.exists(TOFU_LOCK)? { fail problem("OpenTofu state is locked") }
+    if std.sys.Fs.exists(STATE)? { return parse_store(read_json(STATE)?, types)? }
+    if std.sys.Fs.exists(LEGACY)? { fail problem("v0.1.0 state found. Run btofu migrate-state first") }
+    new_store()?
+}
+
+pub fn snapshot_of(store: Store, addr: str) -> Snapshot fails { Problem } {
+    let attrs = store.values.get(addr) ?? .Null
+    Snapshot { value: dynamic(pack_json(attrs)?)?, opaque: store.private_data.get(addr) ?? [] }
+}
+
+priv fn sensitive_paths(schema: Schema, tainted: bool) -> std.json.Value {
+    let paths: Vec<std.json.Value> = []
+    for attr in schema.attrs {
+        if attr.sensitive || tainted {
+            let step = std.json.object()
+            step.push("type", text_value("get_attr"))
+            step.push("value", text_value(attr.name))
+            paths.push(list_value([step.finish()]))
+        }
+    }
+    list_value(move paths)
+}
+
+pub fn record(mut store: Store, node: Resource, spec: Schema, graph: Graph, snapshot: Snapshot) fails { Problem } {
+    let addr = node.address()
+    let deps = graph.closure.get(addr) ?? []
+    let attrs = state_values(materialize(unpack(snapshot)?)?, spec)?
+    let inst = std.json.object()
+    inst.push("schema_version", std.json.Value.from_u64(spec.version))
+    inst.push("attributes", attrs)
+    inst.push("sensitive_attributes", sensitive_paths(spec, graph.tainted.contains(addr)))
+    if !snapshot.opaque.is_empty() { inst.push("private", text_value(std.enc.base64_str(snapshot.opaque, .Standard))) }
+    if !deps.is_empty() { inst.push("dependencies", strings(deps)) }
+    let resource = std.json.object()
+    resource.push("mode", text_value("managed"))
+    resource.push("type", text_value(node.kind))
+    resource.push("name", text_value(node.name))
+    resource.push("provider", text_value(SOURCE))
+    resource.push("instances", list_value([inst.finish()]))
+    store.edges.insert(addr.clone(), move deps)
+    store.values.insert(addr.clone(), move attrs)
+    store.private_data.insert(addr.clone(), snapshot.opaque.clone())
+    store.rows.insert(move addr, resource.finish())
+}
+
+pub fn forget(mut store: Store, addr: str) {
+    let _ = store.rows.remove(addr)
+    let _ = store.values.remove(addr)
+    let _ = store.private_data.remove(addr)
+    let _ = store.edges.remove(addr)
+}
+
+// Check the revision again immediately before an atomic rename. Save a single
+// backup per operation, even when several resources are checkpointed.
+pub fn checkpoint(mut store: Store, outputs: std.json.Value)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if std.sys.Fs.exists(TOFU_LOCK)? || store.exists != std.sys.Fs.exists(STATE)? {
+        fail problem("concurrent state change detected")
+    }
+    if store.exists && read_json(STATE)? != store.base { fail problem("state changed since load") }
+    let serial = unsigned(store.base, "serial")?
+    if serial >= 4_294_967_295 { fail problem("state serial overflow") }
+    let batch: Vec<std.json.Value> = []
+    let keys = store.rows.keys_view().to_vec()
+    keys.sort()
+    for key in keys {
+        let row = store.rows.get(key) catch { _ => fail problem("missing state record") }
+        batch.push(move row)
+    }
+    let patch = std.json.object()
+    patch.push("serial", std.json.Value.from_u64(serial + 1))
+    patch.push("resources", list_value(move batch))
+    patch.push("outputs", outputs)
+    let next = merge(store.base, patch.finish())?
+    let text = std.json.encode_pretty(next)
+    if text.len() > 16_777_216 { fail problem("state exceeds 16 MiB") }
+    if store.exists && !store.backed_up {
+        save("$STATE.backup", std.sys.Fs.read(STATE)?, 0o600)?
+    }
+    save(STATE, text, 0o600)?
+    store.base = next
+    store.exists = true
+    store.backed_up = true
+}
+
+// The graph can change even when no provider attributes change. Keep existing
+// instance metadata, including provider-private data and sensitive paths.
+pub fn edges_changed(store: Store, graph: Graph) -> bool {
+    for addr in store.rows.keys_view() {
+        let before = store.edges.get(addr) ?? []
+        let after = graph.closure.get(addr) ?? []
+        if before != after { return true }
+    }
+    false
+}
+
+pub fn update_edges(mut store: Store, graph: Graph) fails { Problem } {
+    for addr in graph.order {
+        let before = store.edges.get(addr) ?? []
+        let after = graph.closure.get(addr) ?? []
+        if before == after { continue }
+        let row = store.rows.get(addr) catch { _ => fail problem("missing resource record") }
+        let inst = required(row, "instances")?.at(0) catch { _ => fail problem("missing resource instance") }
+        let patch = std.json.object()
+        patch.push("dependencies", strings(after))
+        let top = std.json.object()
+        top.push("instances", list_value([merge(inst, patch.finish())?]))
+        store.rows.insert(addr.clone(), merge(row, top.finish())?)
+        store.edges.insert(addr.clone(), move after)
+    }
+}
+
+pub fn protect_saved(config: Config, store: Store, mut graph: Graph) fails { Problem } {
+    for addr in graph.order {
+        let node = config.resources.get(addr) catch { _ => fail problem("missing graph node") }
+        for path in node.refs {
+            if store.marked.contains(path) || graph.tainted.contains(ref_address(path)?) {
+                if !graph.tainted.contains(addr) { graph.tainted.push(addr.clone()) }
+                break
+            }
+        }
+    }
+    for out in config.outputs {
+        if store.marked.contains(out.reference) || graph.tainted.contains(ref_address(out.reference)?) {
+            if !out.sensitive { fail problem("state marks output ${out.name} as sensitive") }
+        }
+    }
+}

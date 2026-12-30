@@ -1,0 +1,183 @@
+namespace bloodtofu
+
+pub fn resolve_schema(types: Map<str, Schema>, kind: str) -> Schema fails { Problem } {
+    types.get(kind) catch { _ => fail problem("unsupported resource type '$kind'") }
+}
+
+pub fn ref_address(path: str) -> str fails { Problem } {
+    let parts = path.split(".")
+    if parts.len() != 3 { fail problem("invalid reference") }
+    "${parts[0]}.${parts[1]}"
+}
+
+pub fn ref_attribute(config: Config, types: Map<str, Schema>, path: str) -> Attribute fails { Problem } {
+    let addr = ref_address(path)?
+    let node = config.resources.get(addr) catch { _ => fail problem("unknown resource $addr") }
+    resolve_schema(types, node.kind)?.attribute(path.split(".")[2])?
+}
+
+// Topological ordering is deterministic. A node is emitted only after all
+// prerequisites. The inverse order is used when deleting a stack.
+pub fn order_graph(edges: Map<str, Vec<str>>) -> Vec<str> fails { Problem } {
+    let pending: Map<str, u64> = Map.new()
+    let dependents: Map<str, Vec<str>> = Map.new()
+    let queue: Vec<str> = []
+    for addr in edges.keys_view() {
+        let deps = edges.get(addr) ?? []
+        pending.insert(addr.clone(), deps.len())
+        if deps.is_empty() { queue.push(addr.clone()) }
+        for dep in deps {
+            if !edges.contains(dep) { fail problem("$addr depends on unknown resource $dep") }
+            let children = dependents.get(dep) ?? []
+            children.push(addr.clone())
+            dependents.insert(dep.clone(), move children)
+        }
+    }
+    let i: u64 = 0
+    while i < queue.len() {
+        let children = dependents.get(queue[i]) ?? []
+        for child in children {
+            let count = pending.get(child) ?? 0
+            if count == 0 { fail problem("invalid graph edge") }
+            pending.insert(child.clone(), count - 1)
+            if count == 1 { queue.push(child.clone()) }
+        }
+        i += 1
+    }
+    if queue.len() != edges.len() {
+        for addr in edges.keys_view() {
+            if (pending.get(addr) ?? 0) > 0 { fail problem("dependency cycle blocks $addr") }
+        }
+    }
+    queue
+}
+
+pub struct Graph {
+    pub order: Vec<str>
+    pub closure: Map<str, Vec<str>>
+    pub tainted: Vec<str>
+}
+
+pub fn analyze(config: Config, types: Map<str, Schema>) -> Graph fails { Problem } {
+    let edges: Map<str, Vec<str>> = Map.new()
+    for addr in config.resources.keys_view() {
+        let node = config.resources.get(addr) catch { _ => fail problem("missing resource") }
+        let spec = resolve_schema(types, node.kind)?
+        for k in node.args.keys_view() {
+            let attr = spec.attribute(k)?
+            if !attr.optional && !attr.mandatory { fail problem("$addr.$k is read-only") }
+        }
+        for attr in spec.attrs {
+            if attr.mandatory && !node.args.contains(attr.name) { fail problem("$addr requires ${attr.name}") }
+        }
+        for path in node.refs { let _ = ref_attribute(config, types, path)? }
+        edges.insert(addr.clone(), node.deps.clone())
+    }
+    let order = order_graph(edges)?
+    let closure: Map<str, Vec<str>> = Map.new()
+    let tainted: Vec<str> = []
+    for addr in order {
+        let node = config.resources.get(addr) catch { _ => fail problem("missing resource") }
+        let all = node.deps.clone()
+        for dep in node.deps {
+            let inherited = closure.get(dep) ?? []
+            for name in inherited { if !all.contains(name) { all.push(name.clone()) } }
+        }
+        all.sort()
+        closure.insert(addr.clone(), move all)
+        for path in node.refs {
+            if ref_attribute(config, types, path)?.sensitive || tainted.contains(ref_address(path)?) {
+                tainted.push(addr.clone())
+                break
+            }
+        }
+    }
+    for out in config.outputs {
+        let attr = ref_attribute(config, types, out.reference)?
+        if !out.sensitive && (attr.sensitive || tainted.contains(ref_address(out.reference)?)) {
+            fail problem("output ${out.name} requires sensitive = true")
+        }
+    }
+    Graph { order, closure, tainted }
+}
+
+pub fn lookup(values: Map<str, std.json.Value>, path: str) -> std.json.Value fails { Problem } {
+    let addr = ref_address(path)?
+    let obj = values.get(addr) catch { _ => fail problem("unresolved dependency: $addr") }
+    required(obj, path.split(".")[2])?
+}
+
+priv fn scalar_text(v: std.json.Value) -> str fails { Problem } {
+    if v.as_str() is .Some(s) { return s }
+    if v.is_number() || v.is_bool() { return v.encode() }
+    fail problem("expected a scalar string value")
+}
+
+pub fn evaluate(expr: Expr, values: Map<str, std.json.Value>) -> std.json.Value from {} fails { Problem } {
+    match expr {
+        .Literal(v) => v.clone(),
+        .Ref(path) => lookup(values, path)?,
+        .Template(parts) => {
+            let s = ""
+            for p in parts { s.push(scalar_text(evaluate(p, values)?)?) }
+            text_value(s)
+        },
+        .Sequence(items) => {
+            let out: Vec<std.json.Value> = []
+            for e in items { out.push(evaluate(e, values)?) }
+            list_value(move out)
+        },
+        .Dict { names, values: exprs } => {
+            let obj = std.json.object()
+            for i in 0..names.len() { obj.push(names[i], evaluate(exprs[i], values)?) }
+            obj.finish()
+        },
+    }
+}
+
+// These are all the cty types advertised by hashicorp/random 3.9.1.
+pub fn convert(v: std.json.Value, ty: std.json.Value) -> std.json.Value fails { Problem } {
+    if v.is_null() { return .Null }
+    if ty.as_str() is .Some(name) {
+        if name == "string" { return text_value(scalar_text(v)?) }
+        if name == "number" {
+            let n = std.num.parse_i64(scalar_text(v)?) catch { _ => fail problem("expected integer") }
+            return std.json.Value.from_i64(n)
+        }
+        if name == "bool" {
+            let text = scalar_text(v)?
+            if text == "true" || text == "false" { return .Bool { value: text == "true" } }
+        }
+    } else if ty.is_array() && ty.len() == 2 {
+        let collection = ty.at(0) ?? .Null
+        let child = ty.at(1) ?? .Null
+        if collection == text_value("list") {
+            let arr: Vec<std.json.Value> = []
+            for item in elements(v)? { arr.push(convert(item, child)?) }
+            return list_value(move arr)
+        }
+        if collection == text_value("map") {
+            let obj = std.json.object()
+            for key in keys_of(v)? { obj.push(key, convert(required(v, key)?, child)?) }
+            return obj.finish()
+        }
+    }
+    fail problem("invalid value for type ${ty.encode()}")
+}
+
+pub fn attributes(node: Resource, spec: Schema, values: Map<str, std.json.Value>) -> std.json.Value fails { Problem } {
+    let obj = std.json.object()
+    for attr in spec.attrs {
+        let value: std.json.Value = .Null
+        if node.args.lookup(attr.name) is .Some(expr) {
+            value = convert(evaluate(expr, values)?, attr.ty)?
+        }
+        if attr.mandatory && value.is_null() { fail problem("${node.address()}.${attr.name} cannot be null") }
+        if !value.is_null() && (attr.name == "length" || attr.name == "byte_length" || attr.name == "result_count") {
+            let n = value.as_u64() ?? 0
+            if n == 0 || n > 65536 { fail problem("invalid ${attr.name} (1..65536)") }
+        }
+        obj.push(attr.name, value)
+    }
+    obj.finish()
+}

@@ -1,98 +1,175 @@
 namespace bloodtofu
 
-pub const STATE: str = ".bloodtofu/state.json"
-
-@derive(std.Json)
-pub struct State {
-    pub format: u64
-    pub version: str
-    pub pet: Pet
-    pub snapshot: Snapshot
-}
-
-pub fn pet_config(pet: Pet) -> Vec<u8> fails { Problem } {
-    let prefix: msgpack.Value = if pet.prefix.is_empty() { .Nil } else { .Str(pet.prefix.clone()) }
-    dynamic(.Map([
-        msgpack.Entry { key: .Str("id"), value: .Nil },
-        msgpack.Entry { key: .Str("keepers"), value: .Nil },
-        msgpack.Entry { key: .Str("length"), value: .Uint(pet.length) },
-        msgpack.Entry { key: .Str("prefix"), value: prefix },
-        msgpack.Entry { key: .Str("separator"), value: .Str(pet.separator.clone()) },
-    ]))?
-}
-
-pub fn pet_id(snapshot: Snapshot) -> str fails { Problem } {
-    let data = unpack(snapshot)?
-    let .Some(id) = data.get_view("id") else { fail problem("missing random_pet id") }
-    let .Some(text) = id.as_str_view() else { fail problem("missing computed id") }
-    if text.is_empty() { fail problem("empty random_pet id") }
-    text.to_owned()
-}
-
-pub fn load_state() -> Option<State> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
-    if !std.sys.Fs.exists(STATE)? { return .None }
-    let info = std.sys.Fs.stat(STATE)?
-    if !(info.kind is .File) || info.len > 1_048_576 { fail problem("invalid state file") }
-    let state: State = try {
-        std.json.decode<State>(std.sys.Fs.read_text(STATE)?)?
-    } catch { _ => fail problem("cannot decode $STATE. Restore a valid backup") }
-    if state.format != 1 || state.version != VERSION { fail problem("incompatible BloodTofu state") }
-    let _ = pet_id(state.snapshot)?
-    .Some(move state)
-}
-
-priv fn print_id(config: Config, snapshot: Snapshot) needs { std.sys.Stdio } fails { Problem, std.sys.IoError } {
-    let key = if config.output.is_empty() { "random_pet.${config.pet.name}.id" } else { config.output.clone() }
-    say("$key = ${std.json.encode(pet_id(snapshot)?)}")?
-}
-
-// Only a single local resource is supported. Never replace or forget a
-// different resource automatically, even if its label or settings change.
-pub fn execute(mut rpc: Rpc, fd: std.os.Fd, command: str, config: Config)
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock }
-    fails { Problem, std.sys.IoError } {
-    let current = load_state()?
-    let destroy = command == "destroy"
-    let address = "random_pet.${config.pet.name}"
-    let desired = pet_config(config.pet)?
-    configure(mut rpc, fd, desired)?
-    if command == "validate" { return say("Valid: $address")? }
-    let none = dynamic(.Nil)?
-    let prior = Snapshot { value: none.clone(), opaque: [] }
-    if current is .Some(state) {
-        if state.pet.name != config.pet.name { fail problem("resource name differs from state. Restore the original configuration first") }
-        prior = refresh(mut rpc, fd, state.snapshot)?
-        if pet_id(prior)? != pet_id(state.snapshot)? { fail problem("unexpected provider state drift") }
-        if !destroy && state.pet != config.pet {
-            fail problem("changes require replacement. Run btofu destroy --yes before recreating the pet")
+priv fn proposed(spec: Schema, config: std.json.Value, prior: std.json.Value) -> std.json.Value fails { Problem } {
+    let obj = std.json.object()
+    for attr in spec.attrs {
+        let v = required(config, attr.name)?
+        if attr.computed && v.is_null() && !prior.is_null() {
+            v = required(prior, attr.name)?
         }
-    } else if destroy { return say("No resources to destroy.")? }
+        obj.push(attr.name, v)
+    }
+    obj.finish()
+}
 
-    let target = if destroy { none.clone() } else if current.is_some() { prior.value.clone() } else { desired.clone() }
-    let cfg = if destroy { none.clone() } else { desired.clone() }
-    let proposal = Snapshot { value: target, opaque: prior.opaque.clone() }
-    let plan = change(mut rpc, fd, prior, proposal, cfg, false)?
-    let planned = unpack(plan)?
-    if destroy {
-        if !planned.is_nil() { fail problem("provider did not plan a deletion") }
-        let removed = change(mut rpc, fd, prior, plan, cfg, true)?
+priv fn output_values(config: Config, types: Map<str, Schema>, store: Store) -> std.json.Value fails { Problem } {
+    let obj = std.json.object()
+    for out in config.outputs {
+        let attr = ref_attribute(config, types, out.reference)?
+        let entry = std.json.object()
+        entry.push("type", attr.ty)
+        entry.push("value", lookup(store.values, out.reference)?)
+        if out.sensitive { entry.push("sensitive", .Bool { value: true }) }
+        obj.push(out.name, entry.finish())
+    }
+    obj.finish()
+}
+
+priv fn show_outputs(config: Config, store: Store) needs { std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    for out in config.outputs {
+        let value = if out.sensitive { "(sensitive)" } else { lookup(store.values, out.reference)?.encode() }
+        say("${out.name} = $value")?
+    }
+}
+
+priv fn read_current(mut rpc: Rpc, fd: std.os.Fd, kind: str, prior: Snapshot) -> Snapshot
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Problem, std.sys.IoError } {
+    let fresh = refresh(mut rpc, fd, kind, prior)?
+    if pack_json(materialize(unpack(fresh)?)?)? != pack_json(materialize(unpack(prior)?)?)? {
+        fail problem("unexpected provider drift during refresh")
+    }
+    fresh
+}
+
+priv struct Plan {
+    prior: Snapshot
+    target: Snapshot
+    config: Vec<u8>
+}
+
+priv fn plan_resource(mut rpc: Rpc, fd: std.os.Fd, node: Resource, spec: Schema, store: Store, validate_only: bool)
+    -> Plan needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Problem, std.sys.IoError } {
+    let addr = node.address()
+    let config = attributes(node, spec, store.values)?
+    let wire = dynamic(pack_json(config)?)?
+    validate_attributes(mut rpc, fd, node.kind, wire)?
+    let prior = snapshot_of(store, addr)?
+    if validate_only { return Plan { prior: prior.clone(), target: prior, config: wire } }
+    let old = store.values.get(addr) ?? .Null
+    if !old.is_null() { prior = read_current(mut rpc, fd, node.kind, prior)? }
+    let proposal = proposed(spec, config, old)?
+    let candidate = Snapshot { value: dynamic(pack_json(proposal)?)?, opaque: prior.opaque.clone() }
+    let target = change(mut rpc, fd, node.kind, prior, candidate, wire, false)?
+    let planned = unpack(target)?
+    if planned.is_nil() { fail problem("unexpected deletion planned for $addr") }
+    if !old.is_null() && pack_json(materialize(planned)?)? != pack_json(old)? {
+        fail problem("$addr requires replacement. Automatic replacement is disabled")
+    }
+    Plan { prior, target, config: wire }
+}
+
+priv fn depends_on_unknown(node: Resource, store: Store) -> bool fails { Problem } {
+    for path in node.refs {
+        if !store.values.contains(ref_address(path)?) { return true }
+    }
+    false
+}
+
+priv fn remove_all(mut rpc: Rpc, fd: std.os.Fd, config: Config, mut store: Store)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { Problem, std.sys.IoError } {
+    // Deletion follows the last persisted graph rather than a newly edited file.
+    let order = order_graph(store.edges)?
+    if order.is_empty() { return say("No resources to destroy.")? }
+    let nil = dynamic(.Nil)?
+    for i in 0..order.len() {
+        let addr = order[order.len() - 1 - i].clone()
+        let node = config.resources.get(addr) catch { _ => fail problem("missing resource $addr") }
+        let prior = read_current(mut rpc, fd, node.kind, snapshot_of(store, addr)?)?
+        let target = Snapshot { value: nil.clone(), opaque: prior.opaque.clone() }
+        let plan = change(mut rpc, fd, node.kind, prior, target, nil, false)?
+        if !unpack(plan)?.is_nil() { fail problem("provider did not plan deletion") }
+        let removed = change(mut rpc, fd, node.kind, prior, plan, nil, true)?
         if !unpack(removed)?.is_nil() { fail problem("provider did not confirm deletion") }
-        std.sys.Fs.remove(STATE)?
-        return say("Destroyed: $address")?
+        forget(mut store, addr)
+        checkpoint(mut store, std.json.object().finish())?
+        say("Destroyed: $addr")?
     }
-    if current.is_some() {
-        if planned != unpack(prior)? { fail problem("unexpected change to existing random_pet") }
-        say("No changes: $address")?
-        return print_id(config, prior)?
+}
+
+pub fn execute(mut rpc: Rpc, fd: std.os.Fd, command: str, config: Config, types: Map<str, Schema>)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Problem, std.sys.IoError } {
+    let graph = analyze(config, types)?
+    if command == "migrate-state" {
+        let migrated = migrate(config, graph, types)?
+        let initial = output_values(config, types, migrated)?
+        checkpoint(mut migrated, initial)?
+        return say("Migrated one random_pet to $STATE. Original preserved at $LEGACY.")?
     }
-    if planned.is_nil() { fail problem("provider did not plan a creation") }
-    say("Plan: 1 to add, 0 to change, 0 to destroy. (+ $address)")?
+    configure(mut rpc, fd)?
+    let validate = command == "validate"
+    if !validate && std.sys.Fs.exists(TOFU_LOCK)? { fail problem("OpenTofu state is locked") }
+    let store = if validate { new_store()? } else { load_store(types)? }
+    for addr in store.rows.keys_view() {
+        if !config.resources.contains(addr) { fail problem("state contains $addr outside this configuration. Restore the original configuration first") }
+    }
+    if command == "destroy" { return remove_all(mut rpc, fd, config, mut store)? }
+    protect_saved(config, store, mut graph)?
+
+    // First pass checks all known values before any write. Plans depending on
+    // newly generated values are completed just in time in the second pass.
+    let plans: Map<str, Plan> = Map.new()
+    let additions: u64 = 0
+    for addr in graph.order {
+        let node = config.resources.get(addr) catch { _ => fail problem("invalid graph") }
+        let spec = resolve_schema(types, node.kind)?
+        if depends_on_unknown(node, store)? {
+            if store.rows.contains(addr) { fail problem("existing $addr refers to an uncreated resource") }
+            say("Deferred: $addr (waiting for computed attributes)")?
+        } else {
+            let plan = plan_resource(mut rpc, fd, node, spec, store, validate)?
+            plans.insert(addr.clone(), move plan)
+        }
+        if !store.rows.contains(addr) && !validate {
+            additions += 1
+            say("+ $addr")?
+        }
+    }
+    if validate { return say("Valid graph: ${graph.order.len()} resources.")? }
+    let outputs = if additions == 0 { output_values(config, types, store)? } else { std.json.object().finish() }
+    let output_change = pack_json(outputs)? != pack_json(required(store.base, "outputs")?)?
+    let edge_change = edges_changed(store, graph)
+    if additions == 0 && !output_change && !edge_change {
+        say("No changes: ${graph.order.len()} resources.")?
+        return show_outputs(config, store)?
+    }
+    say("Plan: $additions to add, 0 to change, 0 to destroy.")?
+    if edge_change { say("Resource dependencies will change.")? }
+    if output_change && additions == 0 { say("Outputs will change.")? }
     if command == "plan" { return }
-    let created = change(mut rpc, fd, prior, plan, cfg, true)?
-    let _ = pet_id(created)?
-    let state = State { format: 1, version: VERSION, pet: config.pet.clone(), snapshot: created }
-    let bytes = std.json.encode(state)
-    save(STATE, bytes, 0o600)?
-    say("Created: $address")?
-    print_id(config, state.snapshot)?
+    if command != "apply" { fail problem("expected apply") }
+    for addr in graph.order {
+        if store.rows.contains(addr) { continue }
+        let node = config.resources.get(addr) catch { _ => fail problem("invalid graph") }
+        let spec = resolve_schema(types, node.kind)?
+        let plan = if plans.remove(addr) is .Some(saved) { saved } else {
+            plan_resource(mut rpc, fd, node, spec, store, false)?
+        }
+        let created = change(mut rpc, fd, node.kind, plan.prior, plan.target, plan.config, true)?
+        record(mut store, node, spec, graph, created)?
+        if store.rows.len() == graph.order.len() && edge_change { update_edges(mut store, graph)? }
+        let current_outputs = if store.rows.len() == graph.order.len() {
+            output_values(config, types, store)?
+        } else { required(store.base, "outputs")? }
+        checkpoint(mut store, current_outputs)?
+        say("Created: $addr")?
+    }
+    if additions == 0 {
+        if edge_change { update_edges(mut store, graph)? }
+        checkpoint(mut store, outputs)?
+    }
+    show_outputs(config, store)?
 }

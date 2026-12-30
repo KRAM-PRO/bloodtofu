@@ -1,0 +1,49 @@
+namespace bloodtofu
+
+// v0.1 wrote a single raw tfplugin5 DynamicValue and the exact pet inputs.
+// Migration is explicit and one-way. Never edit or remove the source file.
+@derive(std.Json)
+priv struct LegacyPet {
+    pub name: str
+    pub length: u64
+    pub prefix: str
+    pub separator: str
+}
+
+@derive(std.Json)
+priv struct LegacyState {
+    pub format: u64
+    pub version: str
+    pub pet: LegacyPet
+    pub snapshot: Snapshot
+}
+
+pub fn migrate(config: Config, graph: Graph, types: Map<str, Schema>) -> Store
+    needs { std.sys.Random, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if std.sys.Fs.exists(STATE)? || std.sys.Fs.exists(TOFU_LOCK)? { fail problem("destination exists or is locked") }
+    if !std.sys.Fs.exists(LEGACY)? { fail problem("missing v0.1.0 state") }
+    let raw = read_json(LEGACY)?
+    let old = std.json.decode<LegacyState>(raw.encode()) catch { _ => fail problem("invalid v0.1.0 state") }
+    if old.format != 1 || old.version != VERSION { fail problem("unsupported legacy format or provider version") }
+    let addr = "random_pet.${old.pet.name}"
+    let node = config.resources.get(addr) catch { _ => fail problem("restore the original random_pet configuration") }
+    if graph.order.len() != 1 { fail problem("migrate the original pet before adding other resources") }
+    let spec = resolve_schema(types, node.kind)?
+    let store = new_store()?
+    let inputs = attributes(node, spec, store.values)?
+    let attrs = materialize(unpack(old.snapshot)?)?
+    let prefix = if old.pet.prefix.is_empty() { std.json.Value.Null } else { text_value(old.pet.prefix) }
+    if unsigned(attrs, "length")? != old.pet.length || string_field(attrs, "separator")? != old.pet.separator ||
+        required(attrs, "prefix")? != prefix || !required(attrs, "keepers")?.is_null() ||
+        string_field(attrs, "id")?.is_empty() {
+        fail problem("inconsistent legacy snapshot")
+    }
+    let length = required(inputs, "length")?
+    let sep = required(inputs, "separator")?
+    if (length.as_u64() ?? 2) != old.pet.length || (sep.as_str() ?? "-") != old.pet.separator ||
+        required(inputs, "prefix")? != prefix || !required(inputs, "keepers")?.is_null() {
+        fail problem("restore original pet arguments before migration")
+    }
+    record(mut store, node, spec, graph, old.snapshot)?
+    store
+}

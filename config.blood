@@ -1,17 +1,34 @@
 namespace bloodtofu
 
-// Deliberately small grammar. No expression evaluation or string interpolation.
-@derive(std.Json, Eq)
-pub struct Pet {
+// A bounded subset of HCL. References are kept symbolic until their dependencies
+// have materialized. An unresolved reference never becomes a literal null.
+pub enum Expr {
+    Literal(std.json.Value)
+    Ref(str)
+    Template(Vec<Expr>)
+    Sequence(Vec<Expr>)
+    Dict { names: Vec<str>, values: Vec<Expr> }
+}
+
+pub struct Resource {
+    pub kind: str
     pub name: str
-    pub length: u64 = 2
-    pub prefix: str = ""
-    pub separator: str = "-"
+    pub args: Map<str, Expr> = Map.new()
+    pub deps: Vec<str> = []
+    pub refs: Vec<str> = []
+}
+
+pub fn Resource.address(r: Resource) -> str { "${r.kind}.${r.name}" }
+
+pub struct Output {
+    pub name: str
+    pub reference: str
+    pub sensitive: bool
 }
 
 pub struct Config {
-    pub pet: Pet
-    pub output: str = ""
+    pub resources: Map<str, Resource> = Map.new()
+    pub outputs: Vec<Output> = []
 }
 
 priv struct Tokens {
@@ -34,20 +51,19 @@ priv fn lex(source: str) -> Tokens fails { Problem } {
         if b == '"' {
             while i < source.len() && source.byte(i) != '"' {
                 let ch = source.byte(i)
-                if ch < 32 || ch > 126 || ch == '\\' || ch == '$' || ch == '%' {
-                    fail problem("only plain ASCII string literals are supported at byte $i")
-                }
+                if ch < 32 { fail problem("invalid string at byte $i") }
+                if ch == '\\' && i + 1 < source.len() { i += 1 }
                 i += 1
             }
             if i == source.len() { fail problem("unterminated string at byte $start") }
             i += 1
-        } else if std.text.is_ascii_alnum(b) || b == '_' {
+        } else if std.text.is_ascii_alnum(b) || b == '_' || b == '-' {
             while i < source.len() {
                 let ch = source.byte(i)
                 if !std.text.is_ascii_alnum(ch) && ch != '_' && ch != '-' { break }
                 i += 1
             }
-        } else if b != '{' && b != '}' && b != '=' && b != '.' {
+        } else if b != '{' && b != '}' && b != '=' && b != '.' && b != ',' && b != '[' && b != ']' && b != ':' {
             fail problem("unsupported syntax at byte $start")
         }
         words.push(source[start..i].clone())
@@ -69,13 +85,13 @@ priv fn Tokens.next(mut t: Tokens) -> str fails { Problem } {
 
 priv fn Tokens.expect(mut t: Tokens, token: str) fails { Problem } {
     let actual = t.next()?
-    if actual != token { fail problem("expected '$token', got '$actual'") }
+    if actual != token { fail problem("expected '$token' at token ${t.pos}") }
 }
 
 priv fn Tokens.literal(mut t: Tokens) -> str fails { Problem } {
     let raw = t.next()?
-    if raw.byte(0) != '"' { fail problem("expected quoted string, got '$raw'") }
-    raw[1..raw.len() - 1].clone()
+    if raw.byte(0) != '"' { fail problem("expected quoted string") }
+    std.json.decode<str>(raw) catch { _ => fail problem("invalid quoted string") }
 }
 
 priv fn Tokens.label(mut t: Tokens) -> str fails { Problem } {
@@ -103,78 +119,174 @@ priv fn Tokens.provider_block(mut t: Tokens) fails { Problem } {
         } else if key == "version" && !version && (val == VERSION || val == "= $VERSION") {
             version = true
         } else { fail problem("expected hashicorp/random pinned to $VERSION") }
+        let _ = t.accept(",")
     }
     if !source || !version { fail problem("provide both source and version for hashicorp/random") }
     t.expect("}")?
     t.expect("}")?
 }
 
-priv fn Tokens.pet_block(mut t: Tokens) -> Pet fails { Problem } {
-    if t.literal()? != "random_pet" { fail problem("only random_pet is implemented") }
-    let pet = Pet { name: t.label()? }
+
+priv fn reference(path: str, mut refs: Vec<str>) -> Expr fails { Problem } {
+    let parts = path.split(".")
+    if parts.len() != 3 || parts.contains("") { fail problem("expected type.name.attribute reference") }
+    refs.push(path.clone())
+    .Ref(path.clone())
+}
+
+priv fn template(text: str, mut refs: Vec<str>) -> Expr fails { Problem } {
+    let parts: Vec<Expr> = []
+    let start: u64 = 0
+    while start < text.len() {
+        let open = text.find_from(r"${", start) ?? text.len()
+        if open > start { parts.push(.Literal(text_value(text[start..open].clone()))) }
+        if open == text.len() { break }
+        let close = text.find_from("}", open + 2) catch { _ => fail problem("unclosed interpolation") }
+        parts.push(reference(text[open + 2..close].trim(), mut refs)?)
+        start = close + 1
+    }
+    if parts.len() == 1 { return parts[0].clone() }
+    .Template(move parts)
+}
+
+priv fn Tokens.expression(mut t: Tokens, mut refs: Vec<str>, depth: u64) -> Expr fails { Problem } {
+    if depth > 12 || t.pos >= t.items.len() { fail problem("invalid expression") }
+    if t.accept("[") {
+        let seq: Vec<Expr> = []
+        while !t.accept("]") {
+            seq.push(t.expression(mut refs, depth + 1)?)
+            if t.accept("]") { break }
+            t.expect(",")?
+        }
+        return .Sequence(move seq)
+    }
+    if t.accept("{") {
+        let names: Vec<str> = []
+        let values: Vec<Expr> = []
+        while !t.accept("}") {
+            let name = if t.pos < t.items.len() && t.items[t.pos].byte(0) == '"' { t.literal()? } else { t.next()? }
+            if names.contains(name) { fail problem("duplicate map key") }
+            names.push(move name)
+            if !t.accept(":") { t.expect("=")? }
+            values.push(t.expression(mut refs, depth + 1)?)
+            let _ = t.accept(",")
+        }
+        return .Dict { names, values }
+    }
+    if t.items[t.pos].byte(0) == '"' { return template(t.literal()?, mut refs)? }
+    let raw = t.next()?
+    if t.accept(".") {
+        let name = t.next()?
+        t.expect(".")?
+        let attr = t.next()?
+        return reference("$raw.$name.$attr", mut refs)?
+    }
+    if raw == "true" || raw == "false" { return .Literal(.Bool { value: raw == "true" }) }
+    if raw == "null" { return .Literal(.Null) }
+    let n = std.num.parse_i64(raw) catch { _ => fail problem("expected a literal or resource reference") }
+    .Literal(std.json.Value.from_i64(n))
+}
+
+priv fn Tokens.resource(mut t: Tokens) -> Resource fails { Problem } {
+    let kind = t.label()?
+    let name = t.label()?
+    let node = Resource { kind, name }
     t.expect("{")?
-    let seen: Vec<str> = []
+    let explicit = false
     while !t.accept("}") {
         let key = t.next()?
-        if seen.contains(key) { fail problem("duplicate attribute '$key'") }
-        seen.push(key.clone())
         t.expect("=")?
-        match key {
-            "length" => {
-                let raw = t.next()?
-                let n = std.num.parse_u64(raw) ?? 0
-                if n < 1 || n > 10 || raw != "$n" { fail problem("length must be an integer from 1 to 10") }
-                pet.length = n
-            },
-            "prefix" => {
-                pet.prefix = t.literal()?
-                if pet.prefix.is_empty() { fail problem("omit prefix instead of setting it to an empty string") }
-            },
-            "separator" => { pet.separator = t.literal()? },
-            _ => fail problem("unsupported random_pet attribute '$key'"),
+        if key == "depends_on" && !explicit {
+            explicit = true
+            t.expect("[")?
+            while !t.accept("]") {
+                let typ = t.next()?
+                t.expect(".")?
+                let label = t.next()?
+                let address = "$typ.$label"
+                if !node.deps.contains(address) { node.deps.push(move address) }
+                if t.accept("]") { break }
+                t.expect(",")?
+            }
+        } else {
+            if key == "depends_on" || node.args.contains(key) { fail problem("duplicate attribute '$key'") }
+            let expr = t.expression(mut node.refs, 0)?
+            node.args.insert(move key, move expr)
         }
     }
-    pet
+    for path in node.refs {
+        let parts = path.split(".")
+        let dep = "${parts[0]}.${parts[1]}"
+        if !node.deps.contains(dep) { node.deps.push(move dep) }
+    }
+    node
+}
+
+priv fn Tokens.output(mut t: Tokens) -> Output fails { Problem } {
+    let name = t.label()?
+    t.expect("{")?
+    let value = ""
+    let sensitive = false
+    let flag = false
+    while !t.accept("}") {
+        let attr = t.next()?
+        t.expect("=")?
+        if attr == "value" && value.is_empty() {
+            let refs: Vec<str> = []
+            let .Ref(path) = t.expression(mut refs, 0)? else { fail problem("output must reference an attribute") }
+            value = path.clone()
+        } else if attr == "sensitive" && !flag {
+            flag = true
+            sensitive = t.accept("true")
+            if !sensitive { t.expect("false")? }
+        } else { fail problem("invalid output attribute") }
+    }
+    if value.is_empty() { fail problem("output has no value") }
+    Output { name, reference: value, sensitive }
 }
 
 pub fn parse(source: str) -> Config fails { Problem } {
     let t = lex(source)?
     let declared = false
-    let pet: Option<Pet> = .None
-    let output = ""
-    let reference = ""
+    let config = Config {}
     while t.pos < t.items.len() {
         let block = t.next()?
         match block {
-            "terraform" if !declared => {
-                t.provider_block()?
-                declared = true
+            "terraform" if !declared => { t.provider_block()?
+                declared = true },
+            "resource" => {
+                let resource = t.resource()?
+                let addr = resource.address()
+                if config.resources.contains(addr) { fail problem("duplicate resource $addr") }
+                config.resources.insert(move addr, move resource)
             },
-            "resource" if pet.is_none() => { pet = .Some(t.pet_block()?) },
-            "output" if output.is_empty() => {
-                output = t.label()?
-                for word in ["{", "value", "=", "random_pet", "."] { t.expect(word)? }
-                reference = t.next()?
-                for word in [".", "id", "}"] { t.expect(word)? }
+            "output" => {
+                let out = t.output()?
+                for prior in config.outputs {
+                    if out.name == prior.name { fail problem("duplicate output") }
+                }
+                config.outputs.push(move out)
             },
             _ => fail problem("unsupported or duplicate block '$block'"),
         }
     }
-    let .Some(resource) = pet else { fail problem("expected one random_pet resource") }
-    if !output.is_empty() && reference != resource.name { fail problem("output refers to a different resource") }
-    Config { pet: resource, output }
+    if config.resources.is_empty() { fail problem("expected at least one random resource") }
+    config
 }
 
 pub fn load_config() -> Config needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let source = ""
     let paths: Vec<str> = []
     for file in std.sys.Fs.list(".")? {
         let path = file.name.clone()
         if path.ends_with(".tf.json") || path.ends_with(".tofu.json") { fail problem("JSON configuration is unsupported") }
         if path.ends_with(".tf") || path.ends_with(".tofu") { paths.push(move path) }
     }
-    if paths.len() != 1 { fail problem("expected exactly one .tf or .tofu file in the current directory") }
-    let stat = std.sys.Fs.stat(paths[0])?
-    if !(stat.kind is .File) || stat.len > 65536 { fail problem("expected a regular configuration file up to 64 KiB") }
-    let source = std.sys.Fs.read_text(paths[0]) catch { _ => fail problem("cannot read configuration as UTF-8") }
+    for path in paths {
+        let info = std.sys.Fs.stat(path)?
+        if !(info.kind is .File) || info.len > 262144 { fail problem("expected regular configuration files up to 256 KiB") }
+        source.push(std.sys.Fs.read_text(path) catch { _ => fail problem("cannot read configuration as UTF-8") })
+        source.push("\n")
+    }
     parse(source)?
 }

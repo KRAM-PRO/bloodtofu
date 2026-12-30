@@ -1,0 +1,113 @@
+namespace bloodtofu
+
+// JSON is the on-disk representation. tfplugin5 uses MessagePack on the wire.
+// Keep numbers integral throughout, including negative random_integer bounds.
+pub fn text_value(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+pub fn list_value(move items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.items } }
+
+pub fn keys_of(v: std.json.Value) -> Vec<str> fails { Problem } {
+    let .Object { keys, .. } = v else { fail problem("expected an object") }
+    let names: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys.get(i).clone()
+        if names.contains(key) { fail problem("duplicate object member") }
+        names.push(move key)
+    }
+    names
+}
+
+pub fn required(v: std.json.Value, name: str) -> std.json.Value fails { Problem } {
+    v.get(name) catch { _ => fail problem("missing field '$name'") }
+}
+
+pub fn string_field(v: std.json.Value, name: str) -> str fails { Problem } {
+    let .Some(s) = required(v, name)?.as_str() else { fail problem("invalid string field '$name'") }
+    s
+}
+
+pub fn unsigned(v: std.json.Value, name: str) -> u64 fails { Problem } {
+    let .Some(n) = required(v, name)?.as_u64() else { fail problem("invalid numeric field '$name'") }
+    n
+}
+
+pub fn elements(v: std.json.Value) -> Vec<std.json.Value> fails { Problem } {
+    if !v.is_array() { fail problem("expected a list") }
+    let items: Vec<std.json.Value> = []
+    for i in 0..v.len() { items.push(v.at(i) ?? .Null) }
+    items
+}
+
+pub fn strings(names: Vec<str>) -> std.json.Value {
+    let values: Vec<std.json.Value> = []
+    for name in names { values.push(text_value(name)) }
+    list_value(move values)
+}
+
+// Overlay changed fields without dropping metadata written by OpenTofu.
+pub fn merge(base: std.json.Value, patch: std.json.Value) -> std.json.Value fails { Problem } {
+    let result = std.json.object()
+    let fresh = keys_of(patch)?
+    for k in keys_of(base)? {
+        if !fresh.contains(k) { result.push(k, required(base, k)?) }
+    }
+    for k in fresh { result.push(k, required(patch, k)?) }
+    result.finish()
+}
+
+pub fn pack_json(v: std.json.Value) -> msgpack.Value from {} fails { Problem } {
+    match v {
+        .Null => .Nil,
+        .Bool { value } => .Bool(value),
+        .Number { .. } => {
+            let .Some(n) = v.as_i64() else { fail problem("expected a signed 64-bit integer") }
+            msgpack.Value.from_i64(n)
+        },
+        .Str { value } => .Str(value.clone()),
+        .List { .. } => {
+            let arr: Vec<msgpack.Value> = []
+            for item in elements(v)? { arr.push(pack_json(item)?) }
+            .Array(move arr)
+        },
+        .Object { .. } => {
+            let entries: Vec<msgpack.Entry> = []
+            let names = keys_of(v)?
+            names.sort()
+            for k in names {
+                entries.push(msgpack.Entry { key: .Str(k.clone()), value: pack_json(required(v, k)?)? })
+            }
+            .Map(move entries)
+        },
+    }
+}
+
+pub fn materialize(v: msgpack.Value) -> std.json.Value fails { Problem } {
+    match v {
+        .Nil => .Null,
+        .Uint(n) => std.json.Value.from_u64(n),
+        .Int(n) => std.json.Value.from_i64(n),
+        .Bool(b) => .Bool { value: b },
+        .Str(s) => text_value(s),
+        .Array(seq) => {
+            let arr: Vec<std.json.Value> = []
+            for item in seq { arr.push(materialize(item)?) }
+            list_value(move arr)
+        },
+        .Map(entries) => {
+            let obj = std.json.object()
+            for entry in entries {
+                let .Str(key) = entry.key else { fail problem("invalid map key") }
+                obj.push(key, materialize(entry.value)?)
+            }
+            obj.finish()
+        },
+        _ => fail problem("unexpected or unknown value in applied resource"),
+    }
+}
+
+pub fn read_json(path: str) -> std.json.Value needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let info = std.sys.Fs.stat(path)?
+    if !(info.kind is .File) || info.len > 16_777_216 { fail problem("invalid state file") }
+    let bytes = std.sys.Fs.read(path)?
+    std.json.decode_value_bytes(bytes, 64) catch { _ => fail problem("cannot decode $path. Restore a valid backup") }
+}

@@ -37,10 +37,9 @@ priv fn check_diagnostic(data: [u8]) needs { std.sys.Stdio } fails { Problem } {
             if f.number() == 1 { severity = reader.enum_i32(data, f)? }
         }
     } catch { _ => fail problem("malformed provider diagnostic") }
-    let summary = std.text.from_utf8_lossy(part(data, 2)?)
-    let detail = std.text.from_utf8_lossy(part(data, 3)?)
-    if severity != 2 { fail problem("provider: $summary $detail") }
-    std.sys.Stdio.eprintln("warning: $summary $detail")
+    // Provider diagnostics may contain credential values. Do not echo them.
+    if severity != 2 { fail problem("provider rejected the operation (details redacted)") }
+    std.sys.Stdio.eprintln("provider warning (details redacted)")
 }
 
 priv fn invoke(mut rpc: Rpc, fd: std.os.Fd, method: str, data: [u8], diagnostics: u32) -> Vec<u8>
@@ -52,31 +51,81 @@ priv fn invoke(mut rpc: Rpc, fd: std.os.Fd, method: str, data: [u8], diagnostics
     reply
 }
 
-pub fn resource_types(mut rpc: Rpc, fd: std.os.Fd) -> Vec<str>
+pub struct Attribute {
+    pub name: str
+    pub ty: std.json.Value
+    pub mandatory: bool
+    pub optional: bool
+    pub computed: bool
+    pub sensitive: bool
+}
+
+pub struct Schema {
+    pub version: u64
+    pub attrs: Vec<Attribute>
+}
+
+pub fn Schema.attribute(schema: Schema, name: str) -> Attribute fails { Problem } {
+    for a in schema.attrs { if a.name == name { return a.clone() } }
+    fail problem("unknown attribute '$name'")
+}
+
+priv fn scalar(data: [u8], tag: u32) -> u64 fails { Problem } {
+    try {
+        let reader = proto.Reader.new(data, proto.Options {})?
+        loop {
+            let .Some(f) = reader.next(data)? else { break }
+            if f.number() == tag { return reader.uint64(data, f)? }
+        }
+        0
+    } catch { _ => fail problem("invalid numeric field in provider schema") }
+}
+
+pub fn read_schemas(mut rpc: Rpc, fd: std.os.Fd) -> Map<str, Schema>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, Problem } {
     let schema = invoke(mut rpc, fd, "GetSchema", [], 4)?
-    let types: Vec<str> = []
+    let types: Map<str, Schema> = Map.new()
     for entry in fields(schema, 2)? {
-        types.push(std.text.from_utf8_lossy(part(entry, 1)?))
+        let kind = std.text.from_utf8_lossy(part(entry, 1)?)
+        let spec = part(entry, 2)?
+        let block = part(spec, 2)?
+        let attrs: Vec<Attribute> = []
+        for field in fields(block, 2)? {
+            let ty = part(field, 2)?
+            let parsed = std.json.Value.parse_bytes(ty) catch { _ => fail problem("invalid schema type") }
+            attrs.push(Attribute {
+                name: std.text.from_utf8_lossy(part(field, 1)?),
+                ty: parsed,
+                mandatory: scalar(field, 4)? != 0,
+                optional: scalar(field, 5)? != 0,
+                computed: scalar(field, 6)? != 0,
+                sensitive: scalar(field, 7)? != 0,
+            })
+        }
+        types.insert(move kind, Schema { version: scalar(spec, 1)?, attrs })
     }
-    if !types.contains("random_pet") { fail problem("provider lacks random_pet") }
-    types.sort()
+    if types.len() != 10 { fail problem("unexpected hashicorp/random 3.9.1 schema") }
     types
 }
 
-pub fn configure(mut rpc: Rpc, fd: std.os.Fd, config: [u8])
+pub fn configure(mut rpc: Rpc, fd: std.os.Fd)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, Problem } {
     let prep = proto.Writer.new()
     prep.message(1, dynamic(.Map([]))?)
     let reply = invoke(mut rpc, fd, "PrepareProviderConfig", prep.view_of(), 2)?
     let setup = proto.Writer.new()
-    setup.string(1, "0.1.0")
+    setup.string(1, "0.2.0")
     setup.message(2, part(reply, 1)?)
     let _ = invoke(mut rpc, fd, "Configure", setup.view_of(), 1)?
+}
+
+pub fn validate_attributes(mut rpc: Rpc, fd: std.os.Fd, kind: str, config: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, Problem } {
     let check = proto.Writer.new()
-    check.string(1, "random_pet")
+    check.string(1, kind)
     check.message(2, config)
     let _ = invoke(mut rpc, fd, "ValidateResourceTypeConfig", check.view_of(), 1)?
 }
@@ -87,22 +136,22 @@ pub struct Snapshot {
     pub opaque: Vec<u8>
 }
 
-pub fn refresh(mut rpc: Rpc, fd: std.os.Fd, prior: Snapshot) -> Snapshot
+pub fn refresh(mut rpc: Rpc, fd: std.os.Fd, kind: str, prior: Snapshot) -> Snapshot
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, Problem } {
     let read = proto.Writer.new()
-    read.string(1, "random_pet")
+    read.string(1, kind)
     read.message(2, prior.value)
     read.bytes(3, prior.opaque)
     let reply = invoke(mut rpc, fd, "ReadResource", read.view_of(), 2)?
     Snapshot { value: part(reply, 1)?, opaque: part(reply, 3)? }
 }
 
-pub fn change(mut rpc: Rpc, fd: std.os.Fd, prior: Snapshot, target: Snapshot, config: [u8], apply: bool) -> Snapshot
+pub fn change(mut rpc: Rpc, fd: std.os.Fd, kind: str, prior: Snapshot, target: Snapshot, config: [u8], apply: bool) -> Snapshot
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, Problem } {
     let req = proto.Writer.new()
-    req.string(1, "random_pet")
+    req.string(1, kind)
     req.message(2, prior.value)
     req.message(3, target.value)
     req.message(4, config)
@@ -113,7 +162,7 @@ pub fn change(mut rpc: Rpc, fd: std.os.Fd, prior: Snapshot, target: Snapshot, co
     }
     req.bytes(5, prior.opaque)
     let res = invoke(mut rpc, fd, "PlanResourceChange", req.view_of(), 4)?
-    if !fields(res, 2)?.is_empty() { fail problem("replacement required. Destroy the old pet explicitly first") }
+    if !fields(res, 2)?.is_empty() { fail problem("replacement required. No automatic deletion is allowed") }
     Snapshot { value: part(res, 1)?, opaque: part(res, 3)? }
 }
 

@@ -111,7 +111,7 @@ pub fn Rpc.call(mut rpc: Rpc, fd: std.os.Fd, method: str, payload: [u8]) -> Vec<
         let reply = exchange(mut rpc, fd, http.H2Message { headers, body })?
         unary_reply(reply)?
     } catch {
-        grpc.Status { message, .. } => fail problem("$method: $message"),
+        grpc.Status { .. } => fail problem("$method: gRPC failure (details redacted)"),
         http.H2Error { .. } => fail problem("$method: HTTP/2 protocol error"),
         _ => ?,
     }

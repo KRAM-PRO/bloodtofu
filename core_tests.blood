@@ -1,55 +1,5 @@
 namespace bloodtofu
 
-test "defaults and output reference" {
-    let c = parse(r#"resource "random_pet" "example" {}
-output "name" { value = random_pet.example.id }"#)?
-    assert c.pet.length == 2
-    assert c.pet.separator == "-"
-    assert c.output == "name"
-}
-
-test "accepts the pinned registry and ignores comments outside strings" {
-    let c = parse(r#"
-# A provider declaration
-terraform {
-    required_providers {
-        random = {
-            version = "= 3.9.1"
-            source = "registry.opentofu.org/hashicorp/random"
-        }
-    }
-}
-resource "random_pet" "demo_1" {
-    prefix = "test#1"
-    length = 3 // three words
-    separator = "_"
-}
-"#)?
-    assert c.pet.prefix == "test#1"
-    assert c.pet.separator == "_"
-    assert c.pet.length == 3
-}
-
-test "rejects implicit fallbacks and unsupported syntax" {
-    for source in [
-        "",
-        r#"resource "random_pet" "x" { length = 0 }"#,
-        r#"resource "random_pet" "x" { length = 11 }"#,
-        r#"resource "random_pet" "x" { length = var.count }"#,
-        r#"resource "random_pet" "x" { length = 2 length = 1 }"#,
-        r#"resource "random_pet" "x" { keepers = {} }"#,
-        r#"resource "random_pet" "x" { prefix = "${var.name}" }"#,
-        r#"resource "random_pet" "x" { prefix = "unterminated }"#,
-        r#"resource "random_password" "x" {}"#,
-        r#"resource "random_pet" "x" {} resource "random_pet" "y" {}"#,
-        r#"resource "random_pet" "x" {} output "name" { value = random_pet.y.id }"#,
-        r#"resource "random_pet" "x" {} terraform { required_providers { random = { source = "other/random" version = "3.9.1" } } }"#,
-        r#"resource "random_pet" "x" {} terraform { required_providers { random = { source = "hashicorp/random" version = "3.0.0" } } }"#,
-    ] {
-        assert (try parse(source)).is_err()
-    }
-}
-
 test "only pinned platforms and digests" {
     let p = platform_for("Darwin arm64")?
     assert p.arch == "arm64"
@@ -69,36 +19,4 @@ test "only version five inside the private socket directory" {
         "1|5|unix|/tmp/test/plugin123|netrpc|",
         "missing",
     ] { assert (try socket_path(line, "/tmp/test")).is_err() }
-}
-
-test "value round trip through protobuf and MessagePack" {
-    let pet = Pet { name: "test", prefix: "dev", length: 3 }
-    let snapshot = Snapshot { value: pet_config(pet)?, opaque: [] }
-    let doc = unpack(snapshot)?
-    let .Some(count) = doc.get_view("length") else { fail problem("length") }
-    assert count.as_u64() == .Some(3)
-    assert (try pet_id(snapshot)).is_err()
-}
-
-test "rejects missing and malformed provider state" {
-    for wire in [dynamic(.Nil)?, dynamic(.Map([]))?, std.bytes.of_str("garbage")] {
-        let snapshot = Snapshot { value: wire.clone(), opaque: [] }
-        assert (try pet_id(snapshot)).is_err()
-    }
-}
-
-test "preserves opaque provider bytes on disk" {
-    provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all(DATA)?
-        assert load_state()?.is_none()
-        let value = dynamic(.Map([msgpack.Entry { key: .Str("id"), value: .Str("some-pet") }]))?
-        let state = State { format: 1, version: VERSION, pet: Pet { name: "demo" }, snapshot: Snapshot { value, opaque: [0, 255] } }
-        save(STATE, std.json.encode(state), 0o600)?
-        let .Some(loaded) = load_state()? else { fail problem("state missing") }
-        assert pet_id(loaded.snapshot)? == "some-pet"
-        assert loaded.snapshot.opaque == state.snapshot.opaque
-        save(STATE, "{", 0o600)?
-        let broken: Option<Option<State>> = try load_state()
-        assert broken.is_none()
-    }
 }

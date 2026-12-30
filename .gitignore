@@ -15,3 +15,7 @@
 *.tfvars.json
 .env
 .DS_Store
+*.tfplan
+*.tfplan.*
+crash.log
+crash.*.log
